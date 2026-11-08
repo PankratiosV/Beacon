@@ -23,7 +23,7 @@ Beacon allows for integrating Arduino hardware into your laser workflows, allowi
 
 **MUST HAVE LIGHTBURN LASER WINDOW OPEN IF THE VERSION IS LOWER THAN 2.2; IN VERSION 2.2 LIGHTBURN CAN BE MINIMIZED. Both old and new versions will work with Beacon minimized. Reason - OCR needs screen to be open, and 2.2 version uses API, which allows the LightBurn application to be minimized. 
 **
-Windows 10/11 (64-bit) and macOS 12.3 or newer. Free for noncommercial use — see [License](#license).
+Windows 10/11 (64-bit) and macOS 12.3 or newer. Free for personal and business use — see [License](#license).
 
 ## Features
 
@@ -126,8 +126,9 @@ Every release must be signed with the same certificate:
 ## License
 
 Copyright (c) 2026 the Beacon project. Licensed under the
-[PolyForm Noncommercial License 1.0.0](LICENSE.md): you may use, study, change and share Beacon
-for any **noncommercial** purpose. **Selling it or using it commercially is not allowed.**
+[PolyForm Internal Use License 1.0.0](LICENSE.md), with an extra permission for personal use:
+you may use Beacon at home or **in your business**, and read and change the source for your own
+use. **Selling, reselling or redistributing Beacon is not allowed.**
 
 LightBurn is a trademark of LightBurn Software, LLC. Beacon is an independent project and is not
 affiliated with, endorsed or sponsored by LightBurn Software, LLC.

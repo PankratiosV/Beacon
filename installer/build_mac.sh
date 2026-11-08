@@ -122,7 +122,7 @@ set_key LSMinimumSystemVersion string "12.3"
 set_key NSHighResolutionCapable bool true
 set_key NSCameraUsageDescription string "Beacon can attach a webcam picture to job-finished messages."
 set_key NSLocalNetworkUsageDescription string "Beacon talks to your Wi-Fi stack light, smart plugs and phone dashboard on your local network."
-set_key NSHumanReadableCopyright string "Copyright (c) 2026 the Beacon project. PolyForm Noncommercial 1.0.0."
+set_key NSHumanReadableCopyright string "Copyright (c) 2026 the Beacon project. PolyForm Internal Use 1.0.0."
 
 echo "[3/4] Signing..."
 # Changing Info.plist breaks PyInstaller's signature, so the app is always

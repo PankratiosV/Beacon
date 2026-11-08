@@ -2,13 +2,13 @@ BEACON - LICENSE
 
 Copyright (c) 2026 the Beacon project. The source code is public on GitHub.
 
-Beacon is free to use, change and share for any NONCOMMERCIAL purpose under
-the PolyForm Noncommercial License 1.0.0 (full text below). In short:
-  - You may use it, read and change the source code, and share it or your
-    changed version, as long as this license and the copyright notice go
-    with it.
-  - You may NOT sell it or use it for commercial purposes, as defined in
-    the license.
+Beacon is free to use under the PolyForm Internal Use License 1.0.0 (full
+text below), plus an extra permission for personal use. In short:
+  - You may use Beacon at home, for hobby projects, or in your business,
+    including a business that sells engraved or cut products.
+  - You may read and change the source code for your own use.
+  - You may NOT sell, resell or redistribute Beacon, or a changed version of
+    it. Get it from the official download.
 
 SAFETY - PLEASE READ
 Beacon reads the status LightBurn shows (on screen or through LightBurn's
@@ -27,11 +27,15 @@ Software, LLC.
 
 ------------------------------------------------------------------------------
 
-Required Notice: Copyright (c) 2026 the Beacon project
+Copyright (c) 2026 the Beacon project
 
-PolyForm Noncommercial License 1.0.0
-https://polyformproject.org/licenses/noncommercial/1.0.0
+PERSONAL USE (ADDITION TO THE LICENSE BELOW)
 
+In addition to internal business use, personal use for personal study, private entertainment, hobby projects or amateur pursuits is use for a permitted purpose.
+
+PolyForm Internal Use License 1.0.0
+
+https://polyformproject.org/licenses/internal-use/1.0.0
 
 ACCEPTANCE
 
@@ -39,17 +43,7 @@ In order to get any license under these terms, you must agree to them as both st
 
 COPYRIGHT LICENSE
 
-The licensor grants you a copyright license for the software to do everything you might do with the software that would otherwise infringe the licensor's copyright in it for any permitted purpose.  However, you may only distribute the software according to Distribution License and make changes or new works based on the software according to Changes and New Works License.
-
-DISTRIBUTION LICENSE
-
-The licensor grants you an additional copyright license to distribute copies of the software.  Your license to distribute covers distributing the software with changes and new works permitted by Changes and New Works License.
-
-NOTICES
-
-You must ensure that anyone who gets a copy of any part of the software from you also gets a copy of these terms or the URL for them above, as well as copies of any plain-text lines beginning with Required Notice: that the licensor provided with the software.  For example:
-
-> Required Notice: Copyright Yoyodyne, Inc. (http://example.com)
+The licensor grants you a copyright license for the software to do everything you might do with the software that would otherwise infringe the licensor's copyright in it for any permitted purpose.  However, you may only make changes or new works based on the software according to Changes and New Works License, and you may not distribute the software.
 
 CHANGES AND NEW WORKS LICENSE
 
@@ -59,21 +53,13 @@ PATENT LICENSE
 
 The licensor grants you a patent license for the software that covers patent claims the licensor can license, or becomes able to license, that you would infringe by using the software.
 
-NONCOMMERCIAL PURPOSES
-
-Any noncommercial purpose is a permitted purpose.
-
-PERSONAL USES
-
-Personal use for research, experiment, and testing for the benefit of public knowledge, personal study, private entertainment, hobby projects, amateur pursuits, or religious observance, without any anticipated commercial application, is use for a permitted purpose.
-
-NONCOMMERCIAL ORGANIZATIONS
-
-Use by any charitable organization, educational institution, public research organization, public safety or health organization, environmental protection organization, or government institution is use for a permitted purpose regardless of the source of funding or obligations resulting from the funding.
-
 FAIR USE
 
 You may have "fair use" rights for the software under the law. These terms do not limit them.
+
+INTERNAL BUSINESS USE
+
+Use of the software for the internal business operations of you and your company is use for a permitted purpose.
 
 NO OTHER RIGHTS
 
