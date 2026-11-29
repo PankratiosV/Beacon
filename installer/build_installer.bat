@@ -24,6 +24,9 @@ if not exist "%PY%" (
     "%PY%" -m pip install -r installer\build-requirements.txt
     if errorlevel 1 goto :failed
 )
+rem Packages added since the environment was made (e.g. segno in 2.2.0)
+"%PY%" -m pip install -q -r installer\build-requirements.txt
+if errorlevel 1 goto :failed
 
 rem PyInstaller turns the script into dist\Beacon\Beacon.exe plus its _internal
 rem folder (Python and every package inside, so customers need nothing else):

@@ -48,6 +48,9 @@ if [ ! -x "$PY" ]; then
     "$PY" -m pip install --upgrade pip
     "$PY" -m pip install -r installer/requirements-mac.txt pyinstaller==6.22.3 delocate==0.13.0
 fi
+# Packages added since the environment was made (e.g. segno in 2.2.0). The
+# pinned versions already there are left alone, universal Pillow included.
+"$PY" -m pip install -q -r installer/requirements-mac.txt
 
 # Universal Pillow and psutil (see the top). Skipped once they are.
 if ! lipo -archs "$(ls "$ENV"/lib/python3.*/site-packages/PIL/_imaging.*.so)" | grep -q arm64 ||
