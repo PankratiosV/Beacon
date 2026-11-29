@@ -100,8 +100,10 @@ echo "[2/4] Bundling the app..."
     --osx-bundle-identifier "$BUNDLE_ID" \
     --add-data "$PWD/laser_status.ico:." \
     --add-data "$PWD/firmware:firmware" \
+    --add-data "$PWD/webapp:webapp" \
     --add-data "$PWD/laser_stack_light/laser_stack_light.ino:Arduino/laser_stack_light" \
     --add-data "$PWD/esp32_stack_light/esp32_stack_light.ino:Arduino/esp32_stack_light" \
+    --add-data "$PWD/conveyor_line/conveyor_line.ino:Arduino/conveyor_line" \
     --add-data "$PWD/docs/hardware-kit.md:Arduino" \
     --collect-data customtkinter --collect-data certifi \
     --hidden-import beacon.macsys --hidden-import beacon.maccapture \

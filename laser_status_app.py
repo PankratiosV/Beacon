@@ -85,7 +85,7 @@ from tkinter import filedialog, messagebox, ttk
 # together with MyAppVersion in installer/LaserStatus.iss when you release.
 APP_NAME = "Beacon"
 HEADER_TEXT = "Live Laser Status"   # heading inside the main window (title bar says APP_NAME)
-APP_VERSION = "2.1.3"   # keep in step with installer\LaserStatus.iss
+APP_VERSION = "2.2.0"   # keep in step with installer\LaserStatus.iss
 # v2 has its own identity (name, settings folder, taskbar ID, single-instance
 # port, installer ID) so it runs alongside the original without touching it
 SETTINGS_FOLDER = "LaserStatusV2"
@@ -164,6 +164,10 @@ try:
     from PIL import Image, ImageDraw, ImageTk
 except ImportError:
     _missing.append("pillow")
+try:
+    import segno                    # QR codes (web app address); optional
+except ImportError:
+    segno = None
 if _missing:
     fatal("Missing packages: " + ", ".join(_missing) +
           ("\n\nOpen a Command Prompt and run:\npip install " if IS_WIN else
@@ -278,7 +282,7 @@ import subprocess
 import webbrowser
 import zipfile
 from beacon import camera, channels, exporters, flasher, smartplugs, updater, webdash
-from beacon import lbapi
+from beacon import conveyor, lbapi, tones
 if IS_WIN:
     from beacon import winsys as osys
 else:
@@ -332,6 +336,8 @@ ICON_PATH = os.path.join(BASE_DIR, "laser_status.ico")
 # The ready-compiled Uno sketch that "Install on Arduino" uploads (made by
 # installer/build_firmware.sh), one file per hardware choice
 FIRMWARE_DIR = os.path.join(BASE_DIR, "firmware")
+# The web app's files, served by beacon/webdash.py to phones and PCs on the LAN
+WEBAPP_DIR = os.path.join(BASE_DIR, "webapp")
 # The Arduino sketches as source, for the Arduino IDE: the Windows installer
 # puts them in <install folder>\Arduino, the Mac app carries them inside, and
 # running from source they're next to this file.
@@ -411,6 +417,8 @@ DEFAULTS = {
     "topmost": True,
     "chime": False,          # sound when a job finishes
     "chime_file": "",        # own copy of the chosen sound ("" = Windows chime)
+    "chime_sound": "",       # system, chime, bell, dingdong, beeps, alarm or file
+                             # ("" = the own file if there is one, else the system chime)
     "notify_pc": False,      # Windows notification pop-ups
     "tg_token": "",          # Telegram bot token (from @BotFather)
     "tg_chat": "",           # Telegram chat to message
@@ -432,6 +440,13 @@ DEFAULTS = {
     "interval": 1.0,         # seconds between checks
     "arduino": False,
     "port": "Auto-detect",
+    # --- conveyor (its own Arduino running conveyor_line.ino; off by default)
+    "settings_recent": [],   # the last searches in Settings, newest first
+    "conveyor_on": False,
+    "conveyor_remote": False,   # the web app / Android app may run, stop and change it
+    "conveyor_port": "",
+    "conveyor_speed": 800,   # steps per second
+    "conveyor_dir": 1,
     "fw_outputs": "low",     # Install on Arduino: outputs on with LOW (relay boards) / HIGH
     "fw_buzzer": "passive",  # Install on Arduino: passive / active buzzer
     "compact": False,
@@ -486,6 +501,14 @@ DEFAULTS = {
     "settings_order": [],        # Settings page sections, top to bottom ([] = default order)
     # --- how LightBurn is read: "ocr" (screen, any version) or "api" (LightBurn 2.2+)
     "detect_mode": "ocr",
+    # Job messages say the status and the job's title; this adds run time,
+    # today's total and the customer
+    "notify_details": False,
+    # Where the status comes from: "lightburn" (this PC) or "follow" (another
+    # Beacon on the network, through its web app, logged in like a phone)
+    "source": "lightburn",
+    "follow_host": "", "follow_port": 8765, "follow_name": "",
+    "follow_token": "",          # the other Beacon's login for this PC (like a phone's)
     "lb_api_secret": "",         # from pairing; LightBurn can revoke it any time
     "lb_api_trusted": {},        # devices whose "connected" flag can be believed
 }
@@ -1583,15 +1606,16 @@ def list_ports():
     return out
 
 
-def find_arduino_port():
+def find_arduino_port(avoid=()):
     """The first port that looks like an Arduino (Auto-detect), or None. Matches
     by name and by USB vendor ID: 2341 / 2a03 are Arduino, 1a86 is the CH340
-    chip on most Uno clones."""
+    chip on most Uno clones. Ports in `avoid` (the conveyor's board) are
+    skipped."""
     if not HAVE_SERIAL:
         return None
     for p in serial.tools.list_ports.comports():
         text = f"{p.description or ''} {p.manufacturer or ''} {p.hwid or ''} {p.device}".lower()
-        if "bluetooth" in text:
+        if "bluetooth" in text or p.device in avoid:
             continue
         if any(k in text for k in ("arduino", "ch340", "usb-serial", "usb serial",
                                    "vid:pid=2341", "vid:pid=2a03", "vid:pid=1a86")):
@@ -1616,6 +1640,128 @@ def parse_inputs(line):
         return None
     return {"fire": bool(fire), "temp_raw": temp, "door_open": bool(door),
             "flow": bool(flow), "presses": presses, "time": time.time()}
+
+
+def beacon_get(host, port, path, token="", timeout=3.0):
+    """GET a path from another Beacon's web app: (HTTP status, JSON dict).
+    Raises OSError / ValueError if it can't be reached or answers nonsense."""
+    import http.client
+    c = http.client.HTTPConnection(host, int(port), timeout=timeout)
+    try:
+        h = {"Host": f"{host}:{port}", "Cache-Control": "no-store"}
+        if token:
+            h["Cookie"] = f"beacon_session={token}"
+        c.request("GET", path, headers=h)
+        r = c.getresponse()
+        body = r.read(65536)
+        return r.status, (json.loads(body) if body else {})
+    finally:
+        c.close()
+
+
+def beacon_login(host, port, password, device):
+    """Log this PC in to another Beacon with its web app password. Returns
+    (token, None) or (None, the reason)."""
+    import http.client
+    c = http.client.HTTPConnection(host, int(port), timeout=6)
+    try:
+        body = json.dumps({"password": password, "device": device}).encode()
+        c.request("POST", "/api/login", body=body,
+                  headers={"Host": f"{host}:{port}", "Content-Type": "application/json",
+                           "X-Beacon": "1"})
+        r = c.getresponse()
+        data = json.loads(r.read(65536) or b"{}")
+        if r.status == 200:
+            for part in (r.getheader("Set-Cookie") or "").split(";"):
+                k, _, v = part.strip().partition("=")
+                if k == "beacon_session" and v:
+                    return v, None
+            return None, "The other Beacon didn't answer as expected."
+        return None, data.get("message") or f"It said no ({r.status})."
+    except (OSError, ValueError) as e:
+        return None, f"Can't reach it ({e.__class__.__name__})."
+    finally:
+        c.close()
+
+
+def find_beacons(ports=(8765,), skip=()):
+    """Look for Beacons with the web app on, on this PC's networks: every
+    address in the same /24 as each of this PC's addresses, on `ports`, in
+    parallel (about 2 s). Returns [{"name", "host", "port"}], skipping the
+    (host, port) pairs in `skip` (this Beacon itself)."""
+    import concurrent.futures
+    import ipaddress as ipa
+    hosts = []
+    for addr in webdash.local_addresses():
+        net = ipa.ip_network(addr + "/24", strict=False)
+        hosts += [str(h) for h in net.hosts()]
+    targets = [(h, p) for h in dict.fromkeys(hosts) for p in ports if (h, p) not in skip]
+
+    def probe(t):
+        host, port = t
+        try:
+            with socket.create_connection(t, timeout=0.6):
+                pass
+            status, data = beacon_get(host, port, "/api/me", timeout=2)
+            if status == 200 and "logged_in" in data:
+                name = str(data.get("name") or "Beacon")[:40]
+                if data.get("host"):                    # "Beacon on LAPTOP1"
+                    name += " on " + str(data["host"])[:40]
+                return {"name": name, "host": host, "port": port}
+        except (OSError, ValueError):
+            pass
+        return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=96) as pool:
+        found = [f for f in pool.map(probe, targets) if f]
+    return found
+
+
+class FollowDetector(Detector):
+    """Follow mode: the status comes from another Beacon (the one at the
+    laser), read from its web app every half second, as a logged-in device.
+    Sends the same messages as the LightBurn readers, so everything else
+    (light, buzzer, chime, pill, stats) works as usual."""
+
+    def __init__(self, out_q, interval, host, port, token, name):
+        super().__init__(None, out_q, min(float(interval), 0.5))
+        self.host, self.port, self.token = host, int(port), token
+        self.name = name or host
+        self._progress = None
+        self.ok = None              # None: not asked yet; True / False: last answer
+
+    def debounce(self, status):
+        """The other Beacon has already settled the status: take it as is."""
+        self.since = None
+        self.shown = status
+
+    def progress_from(self, lines):
+        return self._progress
+
+    def scan(self):
+        lines = [f"following: {self.host}:{self.port}"]
+        if not self.token:
+            self.ok = False
+            return None, "Not connected to another Beacon yet", lines, "follow-error"
+        try:
+            status, s = beacon_get(self.host, self.port, "/api/state", self.token)
+        except (OSError, ValueError):
+            self.ok = False
+            return (None, f"Can't reach Beacon on {self.name}. Is it on, with its web app "
+                          "on?", lines, "follow-error")
+        if status == 401:
+            self.ok = False
+            return (None, f"Beacon on {self.name} logged this PC out (new password?). "
+                          "Connect again.", lines, "follow-error")
+        if status != 200:
+            self.ok = False
+            return None, f"Beacon on {self.name} answered {status}", lines, "follow-error"
+        self.ok = True
+        st = s.get("state")
+        st = None if st in (None, "none") else st
+        self._progress = s.get("progress")
+        self.file_name = s.get("job_name") or ""
+        note = f"{self.name}: " + (s.get("subtitle") or "")
+        return st, note, lines + [f"state: {st}"], "follow"
 
 
 # The serial / UDP protocol, one command per line (see the .ino sketches):
@@ -1674,6 +1820,7 @@ class ArduinoLink(LinkBase):
         # open a port, so the upload must wait for this, not just for _ser to
         # be None (the thread may be about to open it again).
         self.held = threading.Event()
+        self.avoid = set()          # ports Auto-detect must skip (the conveyor's board)
         self._opened_at = 0.0
 
     def _read_inputs(self):
@@ -1732,7 +1879,7 @@ class ArduinoLink(LinkBase):
                 self.stop_evt.wait(0.5)
                 continue
             wanted = self.port if self.port != "Auto-detect" else (
-                self._open_port or find_arduino_port())
+                self._open_port or find_arduino_port(self.avoid))
             if self._ser is not None and wanted != self._open_port:
                 self._close(send_off=True)
             if self._ser is None:
@@ -2274,6 +2421,7 @@ class PlainLabel(tk.Label):
 # original file is moved or deleted. WMP_PLAYING is Media Player's playState
 # value for "playing".
 SOUNDS_DIR = os.path.join(CONFIG_DIR, "sounds")
+TONES_DIR = os.path.join(CONFIG_DIR, "builtin-sounds")    # Chime, Bell... made on first use
 SOUND_TYPES = [("Sound files", "*.mp3 *.wav *.wma *.m4a"), ("All files", "*.*")]
 WMP_PLAYING = 3
 
@@ -2714,8 +2862,8 @@ def build_report(kind, end, runlog, costs, now=None):
     # Example daily report body:
     #     Laser on: 3h 12m
     #     Jobs: 14  ·  longest 41m 3s
-    #     Cost: $4.80
     #     vs the 24 h before: ▲ 18%
+    # (No prices in messages: costs are on the Statistics page.)
     lines = []
     if kind == "hourly":
         title = f"⏱ Hourly report · {start:%H:%M}–{end:%H:%M}"
@@ -2730,9 +2878,6 @@ def build_report(kind, end, runlog, costs, now=None):
     if jobs and kind != "hourly":
         job_line += f"  ·  longest {fmt_human(max(j['run'] for j in jobs))}"
     lines.append(job_line)
-    rate = cost_per_hour(costs)
-    if rate > 0:
-        lines.append(f"Cost: {costs['currency']}{run * rate / 3600:,.2f}")
     change = _change_line(run, prev, {"hourly": "the hour before", "daily": "the 24 h before",
                                       "weekly": "the week before"}[kind])
     if change:
@@ -2909,13 +3054,24 @@ class App:
         self.arduino.enabled = self.s["arduino"]
         self.arduino.port = self.s["port"]
         self.netlight = NetLight()
+        self.conveyor = conveyor.ConveyorLink()
         self.netlight.enabled = self.s["wifi_on"]
         self.netlight.host = self.s["wifi_host"]
         self.plugs = smartplugs.PlugWorker()
-        self.dash = webdash.Dashboard(APP_NAME, self.dash_state, self.dash_command)
+        # The web app (Settings › Phone & Wi-Fi): one shared password, logged-in
+        # devices in their own file, served only to the local network
+        self.web_auth = webdash.WebAuth(os.path.join(CONFIG_DIR, "webapp-auth.json"))
+        self._migrate_dash_pin()
+        self.dash = webdash.Dashboard(APP_NAME, self.dash_state, self.dash_command,
+                                      files=WEBAPP_DIR, auth=self.web_auth,
+                                      get_stats=self.dash_stats)
+        # make the built-in sounds now (about 2 s), so picking one plays at once
+        threading.Thread(target=lambda: [tones.path_for(n, TONES_DIR) for n in tones.NAMES],
+                         daemon=True).start()
         self.checklog = DetectionLog(os.path.join(CONFIG_DIR, "detection-check"))
         self.checklog.enabled = bool(self.s["check_log"])
         self._dash_snapshot = {}
+        self._dash_stats, self._dash_stats_at = {}, 0.0
         # The tray icon and the global hotkey use a hidden Win32 window whose
         # messages Tk's own loop dispatches. Its window procedure runs in the
         # middle of that dispatch, where touching Tk crashes Python, so its
@@ -2931,15 +3087,19 @@ class App:
         self.subpages = {}
         self.test_buttons = {}
         self.test_var = ctk.BooleanVar(value=False)
+        self.apply_conveyor_link()
         self.build_status_page()
         self.build_pill()
         self.update_test_ui()
         self.rebuild_relay_panel()
+        self.rebuild_conveyor_panel()
         self.show_page("status")
 
         self.detector.start()
         self.arduino.start()
         self.netlight.start()
+        if HAVE_SERIAL:
+            self.conveyor.start()
         self.plugs.start()
         threading.Thread(target=self.telegram_poller, daemon=True).start()
         self.apply_windows_settings()
@@ -3046,6 +3206,7 @@ class App:
 
         self.relay_panel = ctk.CTkFrame(p, fg_color="transparent")
         self.relay_panel.pack(fill="x", padx=15, pady=(0, 8))
+        self.build_conveyor_panel(p)        # packed only while it's switched on
 
         foot = self.home_foot = ctk.CTkFrame(p, fg_color="transparent")
         foot.pack(fill="x", padx=22, pady=(0, 14))
@@ -3058,6 +3219,11 @@ class App:
         self.ard_dot.pack(side="right", padx=(0, 4))
 
     def section(self, master, title, key=None):
+        box = self._section(master, title, key)
+        box._search_section = title         # search results say which section
+        return box
+
+    def _section(self, master, title, key=None):
         """A titled card. With a key (Settings page) it's a category: a heading
         with its short description and ▲ ▼ to move it, above the card. It's
         laid out by apply_settings_order(), in the order the user chose."""
@@ -3095,12 +3261,13 @@ class App:
     # Each key names one category created with section(body, title, key) in
     # build_settings_page(). The order the user chooses is saved as a list of
     # these keys in settings["settings_order"].
-    SETTINGS_ORDER = ["detection", "arduino", "relays", "telegram", "notifications",
+    SETTINGS_ORDER = ["detection", "arduino", "conveyor", "relays", "telegram", "notifications",
                       "display", "reports", "windows", "shop", "test", "help",
                       "diagnostics", "check"]
     CATEGORY_HINTS = {
         "detection": "Screen, LightBurn API or both; how often",
         "arduino": "USB stack light and buzzer",
+        "conveyor": "A stepper conveyor for production runs",
         "relays": "Buttons for a fan, air assist and more",
         "telegram": "Bot, chat, commands from your phone",
         "notifications": "What to be told, quiet hours, channels",
@@ -3183,10 +3350,12 @@ class App:
         r.pack(fill="x", padx=14, pady=9)
         txt = PlainFrame(r)
         txt.pack(side="left", fill="x", expand=True)
-        PlainLabel(txt, text=label, font=self.font(13)).pack(fill="x", pady=(2, 2))
+        title = PlainLabel(txt, text=label, font=self.font(13))
+        title.pack(fill="x", pady=(2, 2))
         if sub:
             PlainLabel(txt, text=sub, font=self.font(11), text_color=MUTED,
                        wraplength=200).pack(fill="x", pady=(0, 2))
+        self.index_setting(label, sub, r, title)
         return r
 
     def note(self, box, text, pady=(0, 8)):
@@ -3214,8 +3383,9 @@ class App:
 
     def entry_row(self, box, key, label, secret=False, kind=str, placeholder=""):
         """A labelled text box saved as you type (kind=int/float for numbers)."""
-        PlainLabel(box, text=label, font=self.font(11), text_color=MUTED).pack(
-            fill="x", padx=14, pady=(8, 2))
+        title = PlainLabel(box, text=label, font=self.font(11), text_color=MUTED)
+        title.pack(fill="x", padx=14, pady=(8, 2))
+        self.index_setting(label, "", title, title)
         var = ctk.StringVar(value="" if self.s[key] in (None, "") else str(self.s[key]))
 
         def changed(*_):
@@ -3263,6 +3433,7 @@ class App:
                      text_color=TEXT).pack(side="right", padx=4)
         body = ctk.CTkScrollableFrame(p, **SCROLL_STYLE, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=12, pady=(4, 12))
+        p._search_title = title             # settings found here show this page's name
         return p, body
 
     def switch_row(self, box, key, label, sub, on_change=None):
@@ -3282,6 +3453,241 @@ class App:
                       width=46, command=changed).pack(side="right")
         return var
 
+    # ------------------------------------------------------ settings search
+    # Every row the helpers above build (row, switch_row, menu_row, entry_row,
+    # open_row) is indexed as it's made, so a new setting is searchable
+    # without any extra work. The sub-pages (Phone & Wi-Fi, channels, alerts)
+    # are built the first time someone searches, so they're found too.
+    SEARCH_ALIASES = {"ip": ("address", "link", "web app"), "wifi": ("wi-fi",),
+                      "wi-fi": ("wifi",), "sound": ("chime", "buzzer"),
+                      "notification": ("notif", "alert"), "pin": ("password",),
+                      "phone": ("phone", "web app"), "light": ("light", "arduino")}
+
+    def index_setting(self, label, sub, widget, title_label):
+        """Remember one setting for search (called by the row helpers)."""
+        if not hasattr(self, "search_index"):
+            self.search_index = []
+        self.search_index.append({"label": label, "sub": sub or "", "widget": widget,
+                                  "title": title_label})
+
+    def _setting_place(self, widget):
+        """(page name, page title, section title) for a widget in Settings or a
+        sub-page, by walking up its parents."""
+        section, w = "", widget
+        while w is not None:
+            if not section and getattr(w, "_search_section", None):
+                section = w._search_section
+            for name, page in [("settings", getattr(self, "settings_page", None)),
+                               *self.subpages.items()]:
+                if w is page:
+                    return name, getattr(page, "_search_title", name), section
+            w = getattr(w, "master", None)
+        return None, "", section
+
+    def settings_search(self, query):
+        """The settings matching every word of `query`, best first."""
+        words = [w for w in query.lower().split() if w]
+        found = []
+        for e in getattr(self, "search_index", []):
+            try:
+                if not e["widget"].winfo_exists():
+                    continue
+            except tk.TclError:
+                continue
+            if "place" not in e:
+                e["place"] = self._setting_place(e["widget"])
+            page, page_title, section = e["place"]
+            if page is None:
+                continue
+            label = e["label"].lower()
+            hay = " ".join((label, e["sub"].lower(), section.lower(), page_title.lower()))
+            # words match at the start of a word ("ip" finds "IP", not "skip")
+            def has(term, text):
+                return re.search(r"(?<![a-z0-9])" + re.escape(term), text) is not None
+            if not all(any(has(t, hay) for t in (w,) + self.SEARCH_ALIASES.get(w, ()))
+                       for w in words):
+                continue
+            score = sum(3 if label.startswith(w) else 2 if has(w, label) else
+                        1 if any(has(a, label) for a in self.SEARCH_ALIASES.get(w, ())) else 0
+                        for w in words)
+            found.append((score, e, page, page_title, section))
+        found.sort(key=lambda x: -x[0])
+        seen, out = set(), []
+        for score, e, page, page_title, section in found:
+            key = (e["label"], page, section)
+            if key not in seen:
+                seen.add(key)
+                out.append({"entry": e, "page": page, "where": section or page_title})
+        return out
+
+    SEARCH_ROWS = 7
+
+    def _build_search_card(self):
+        """The card's widgets, made once and reused: a list of result buttons,
+        a "no match" line, and the recent searches."""
+        box = self.search_box
+        self.search_results = []
+        for i in range(self.SEARCH_ROWS):
+            b = ctk.CTkButton(box, text="", anchor="w", height=32, corner_radius=8,
+                              fg_color="transparent", hover_color=CARD_BORDER,
+                              text_color=TEXT, font=self.font(12))
+            self.search_results.append(b)
+        self.search_none = PlainLabel(box, text="", font=self.font(12), text_color=MUTED)
+        self.search_recent = PlainFrame(box)
+        head = PlainFrame(self.search_recent)
+        head.pack(fill="x", padx=12, pady=(8, 2))
+        PlainLabel(head, text="Recent searches", font=self.font(11),
+                   text_color=MUTED).pack(side="left")
+        ctk.CTkButton(head, text="Clear", width=44, height=22, corner_radius=8,
+                      fg_color="transparent", hover_color=CARD_BORDER, text_color=MUTED,
+                      font=self.font(11), command=self.clear_recent_searches).pack(side="right")
+        self.search_chips = PlainFrame(self.search_recent)
+        self.search_chips.pack(fill="x", padx=10, pady=(2, 10))
+        self._chips_for = None
+        self.search_pad = PlainFrame(box, height=4)
+        self._search_shown = []
+
+    def _show_in_card(self, widgets):
+        """Pack exactly these widgets in the card (only if that changes)."""
+        if widgets == self._search_shown:
+            return
+        for w in self._search_shown:
+            w.pack_forget()
+        for i, w in enumerate(widgets):
+            if w in self.search_results:
+                w.pack(fill="x", padx=6, pady=(4 if i == 0 else 0, 0))
+            elif w is self.search_none:
+                w.pack(fill="x", padx=14, pady=12)
+            else:
+                w.pack(fill="x", padx=4, pady=(2, 4) if w is self.search_recent else 0)
+        self._search_shown = list(widgets)
+
+    def _place_search_card(self):
+        """Float the card just under the search box, over the settings."""
+        if not self.search_box.winfo_ismapped() and not getattr(self, "_card_open", False):
+            return
+        e, page = self.search_entry, self.settings_page
+        w = max(1, page.winfo_width())
+        y = (e.winfo_y() + e.winfo_height()) / self.scale + 6
+        self.search_box.place(in_=page, x=18, y=y, relwidth=max(0.1, (w - 36 * self.scale) / w))
+        self.search_box.lift()
+
+    def schedule_search(self):
+        """Search once typing pauses (each keypress restarts the wait)."""
+        if getattr(self, "_search_job", None):
+            self.root.after_cancel(self._search_job)
+        self._search_job = self.root.after(90, self.update_search)
+
+    def update_search(self):
+        """Refresh the floating card: matches, or the recent searches while
+        the box is empty and focused."""
+        self._search_job = None
+        q = self.search_var.get().strip()
+        focus = self.root.focus_get()
+        focused = focus is not None and str(focus).startswith(str(self.search_entry))
+        if not q:
+            recent = [r for r in self.s.get("settings_recent") or [] if r][:6]
+            if not (focused and recent):
+                return self.close_search()
+            if recent != self._chips_for:               # rebuilt only when they change
+                self._chips_for = recent
+                for w in self.search_chips.winfo_children():
+                    w.destroy()
+                for r in recent:
+                    ctk.CTkButton(self.search_chips, text=r, height=26, width=10,
+                                  corner_radius=13, fg_color=CARD_BORDER,
+                                  hover_color=("#D1D5DB", "#2E3340"), text_color=TEXT,
+                                  font=self.font(12),
+                                  command=lambda r=r: (self.search_var.set(r),
+                                                       self.search_entry.icursor("end"))
+                                  ).pack(side="left", padx=2, pady=2)
+            self._show_in_card([self.search_recent])
+        else:
+            if not all(n in self.subpages for n, _ in self._subpage_builders()):
+                self.build_subpages()                   # only if not prebuilt yet
+            results = self.settings_search(q)[:self.SEARCH_ROWS]
+            if not results:
+                self.search_none.configure(text=f"No settings match \u201c{q}\u201d")
+                self._show_in_card([self.search_none])
+            else:
+                for b, res in zip(self.search_results, results):
+                    text = f"{res['entry']['label']}   \u00b7  {res['where']}"
+                    if b.cget("text") != text:
+                        b.configure(text=text)
+                    b.configure(command=lambda res=res: self.open_search_result(res))
+                self._show_in_card(self.search_results[:len(results)] + [self.search_pad])
+        self._card_open = True
+        self._place_search_card()
+
+    def close_search(self, clear=False):
+        """Hide the results card (Esc also empties the box)."""
+        if getattr(self, "_search_job", None):
+            self.root.after_cancel(self._search_job)
+            self._search_job = None
+        if clear and self.search_var.get():
+            self.search_var.set("")
+            if self._search_job:
+                self.root.after_cancel(self._search_job)
+                self._search_job = None
+        self._card_open = False
+        if self.search_box.winfo_manager():
+            self.search_box.place_forget()
+
+    def open_first_result(self):
+        """Enter in the search box opens the best match."""
+        if getattr(self, "_search_job", None):     # Enter before the pause: search now
+            self.update_search()
+        results = self.settings_search(self.search_var.get().strip())
+        if results:
+            self.open_search_result(results[0])
+
+    def clear_recent_searches(self):
+        self.s["settings_recent"] = []
+        save_settings(self.s)
+        self.close_search()
+
+    def open_search_result(self, res):
+        """Go to a found setting: its page, scrolled to it, briefly
+        highlighted. The search words are remembered as a recent search."""
+        q = self.search_var.get().strip()
+        if q:
+            recent = [r for r in self.s.get("settings_recent") or [] if r.lower() != q.lower()]
+            self.s["settings_recent"] = [q] + recent[:5]
+            save_settings(self.s)
+        self.close_search()
+        if res["page"] != self.page:
+            self.show_page(res["page"])
+        self.root.after(60, lambda: self.reveal_setting(res["entry"]))
+
+    def reveal_setting(self, entry):
+        """Scroll the setting into view and flash it: an accent bar beside it
+        and its name in the accent colour for a moment."""
+        w = entry["widget"]
+        sf = w
+        while sf is not None and not isinstance(sf, ctk.CTkScrollableFrame):
+            sf = getattr(sf, "master", None)
+        if sf is not None:
+            self.root.update_idletasks()
+            canvas = sf._parent_canvas
+            total = (canvas.bbox("all") or (0, 0, 0, 1))[3] or 1
+            y = w.winfo_rooty() - sf.winfo_rooty()
+            canvas.yview_moveto(max(0.0, (y - 80 * self.scale) / total))
+        title = entry["title"]
+        old = title.cget("text_color")
+        title.configure(text_color=ACCENT)
+        # the bar sits in the gap left of the row, so it covers nothing
+        bw = max(3, round(3 * self.scale))
+        bar = tk.Frame(w.master, bg=pick(ACCENT), width=bw, height=w.winfo_height())
+        bar.place(x=max(0, w.winfo_x() - bw - round(4 * self.scale)), y=w.winfo_y())
+
+        def restore():
+            try:
+                title.configure(text_color=old)
+                bar.destroy()
+            except tk.TclError:
+                pass
+        self.root.after(1800, restore)
+
     def build_settings_page(self):
         """Settings: every category open on one scrolling page, each under its
         heading, in the order the user chose (▲ ▼). Layout and text are
@@ -3295,6 +3701,23 @@ class App:
                       font=self.font(13, "bold"),
                       command=lambda: self.show_page("status")).pack(side="left")
         PlainLabel(head, text="Settings", font=self.font(15, "bold")).pack(side="right", padx=4)
+        p._search_title = "Settings"
+        # Search: matches appear in a card under the box; empty and focused, it
+        # offers the recent searches
+        self.search_var = ctk.StringVar()
+        self.search_entry = ctk.CTkEntry(p, textvariable=self.search_var, height=34,
+                                         corner_radius=10, font=self.font(13),
+                                         placeholder_text="\U0001F50D  Search settings")
+        self.search_entry.pack(fill="x", padx=18, pady=(10, 0))
+        self.search_var.trace_add("write", lambda *_: self.schedule_search())
+        self.search_entry.bind("<FocusIn>", lambda e: self.root.after(10, self.update_search))
+        self.search_entry.bind("<Escape>", lambda e: self.close_search(clear=True))
+        self.search_entry.bind("<Return>", lambda e: self.open_first_result())
+        self.search_box = ctk.CTkFrame(p, fg_color=CARD, corner_radius=12, border_width=1,
+                                       border_color=CARD_BORDER)
+        self._build_search_card()
+        p.bind("<Configure>", lambda e: self._place_search_card(), add="+")
+        self.root.after(800, self.prebuild_subpages)
         body = ctk.CTkScrollableFrame(p, **SCROLL_STYLE, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=12, pady=(4, 12))
         self.settings_body = body
@@ -3314,21 +3737,30 @@ class App:
                         on_change=lambda: self.root.attributes("-topmost", self.s["topmost"]))
         self.chime_var = self.switch_row(box, "chime", "Chime when a job finishes", None)
         r = self.row(box, "Chime sound")
-        ctk.CTkButton(r, text="Choose…", width=74, height=28, corner_radius=8,
-                      font=self.font(12), command=self.choose_chime).pack(side="right")
-        self.chime_reset_btn = ctk.CTkButton(
-            r, text="✕", width=28, height=28, corner_radius=8, fg_color="transparent",
-            hover_color=CARD_BORDER, text_color=MUTED, font=self.font(12),
-            command=self.reset_chime)
-        self.chime_reset_btn.pack(side="right", padx=(0, 4))
+        self.chime_menu = ctk.CTkOptionMenu(r, values=["-"], width=150, height=28,
+                                            font=self.font(12), dropdown_font=self.font(12),
+                                            command=self.pick_chime_sound)
+        self.chime_menu.pack(side="right")
         ctk.CTkButton(r, text="▶", width=28, height=28, corner_radius=8,
                       fg_color="transparent", hover_color=CARD_BORDER, text_color=ACCENT,
                       font=self.font(12),
-                      command=lambda: play_chime(self.s["chime_file"])).pack(side="right",
-                                                                              padx=(0, 2))
-        self.chime_name = PlainLabel(box, text="", font=self.font(11), text_color=MUTED,
-                                       anchor="w")
-        self.chime_name.pack(fill="x", padx=14, pady=(0, 8))
+                      command=lambda: play_chime(self.chime_path())).pack(side="right",
+                                                                              padx=(0, 4))
+        # your own file: its name, Choose… and ✕ on the line under the menu
+        own = PlainFrame(box)
+        own.pack(fill="x", padx=14, pady=(0, 8))
+        ctk.CTkButton(own, text="Choose…", width=74, height=26, corner_radius=8,
+                      fg_color="transparent", border_width=1, border_color=CARD_BORDER,
+                      hover_color=CARD_BORDER, text_color=ACCENT,
+                      font=self.font(12), command=self.choose_chime).pack(side="right")
+        self.chime_reset_btn = ctk.CTkButton(
+            own, text="✕", width=26, height=26, corner_radius=8, fg_color="transparent",
+            hover_color=CARD_BORDER, text_color=MUTED, font=self.font(12),
+            command=self.reset_chime)
+        self.chime_reset_btn.pack(side="right", padx=(0, 4))
+        self.chime_name = PlainLabel(own, text="", font=self.font(11), text_color=MUTED,
+                                     anchor="w")
+        self.chime_name.pack(side="left", fill="x", expand=True)
         self.show_chime_name()
 
         r = self.row(box, "Appearance")
@@ -3339,7 +3771,18 @@ class App:
         PlainFrame(box, height=4).pack()
 
         # --- Detection: screen reading or LightBurn's API
-        box = self.section(body, "Detection", "detection")
+        sect = self.section(body, "Detection", "detection")
+        self.row(sect, "Status comes from", "Another Beacon: for a PC without LightBurn, "
+                                            "e.g. a stack light in another room")
+        self.source_seg = Segmented(sect, values=list(self.SOURCES.values()),
+                                    command=self.set_source, font=self.font(12))
+        self.source_seg.set(self.SOURCES[self.s["source"]])
+        self.source_seg.pack(fill="x", padx=14, pady=(0, 6))
+        self.source_holder = PlainFrame(sect)
+        self.source_holder.pack(fill="x")
+        self.follow_box = PlainFrame(self.source_holder)
+        self._build_follow_box(self.follow_box)
+        box = self.lightburn_box = PlainFrame(self.source_holder)
         self.row(box, "Read LightBurn's status from", None)
         self.detect_seg = Segmented(box, values=list(self.DETECT_MODES.values()),
                                                  command=self.set_detect_mode,
@@ -3366,6 +3809,7 @@ class App:
         self.api_btn.pack(side="right", padx=6)
         self.api_status = self.note(box, "", pady=(0, 12))
         self.show_api_status()
+        self.show_source()
 
         # --- Relay buttons
         box = self.section(body, "Relay buttons", "relays")
@@ -3434,6 +3878,9 @@ class App:
                             ).pack(fill="x", padx=14, pady=3)
         self.note(box, "Safety alarms (fire, overheating, no exhaust, unattended) are always "
                        "sent when their sensor is on.", pady=(4, 0))
+        self.switch_row(box, "notify_details", "More detail in job messages",
+                        "Job messages say the status and the job's title. This adds the "
+                        "customer, run time and today's total.")
         hours = {h: f"{h:02d}:00" for h in range(24)}
         self.switch_row(box, "quiet_on", "Quiet hours",
                         "Only safety alarms and disconnects get through")
@@ -3451,7 +3898,7 @@ class App:
                       "channels")
         self.open_row(box, "Alerts & safety", "Long jobs, laser free, sensors, unattended runs",
                       "safety")
-        self.open_row(box, "Phone & Wi-Fi", "Phone dashboard and the Wi-Fi light", "remote")
+        self.open_row(box, "Phone & Wi-Fi", "Web app for phones and PCs, and the Wi-Fi light", "remote")
         PlainFrame(box, height=6).pack()
 
         # --- Usage reports
@@ -3558,6 +4005,37 @@ class App:
         self.action_button(self.row(box, "Arduino sketches",
                                     "To change pins or settings in the Arduino IDE"),
                            "Show", lambda: open_path(SKETCH_DIR), 70).pack(side="right")
+
+        # --- Conveyor: a second Arduino running conveyor_line.ino drives a
+        # stepper conveyor; the main screen gets Run/Stop, speed and direction
+        box = self.section(body, "Conveyor", "conveyor")
+        self.switch_row(box, "conveyor_on", "Conveyor control",
+                        "Run, stop and set the speed from the main screen",
+                        on_change=self.apply_conveyor)
+        self.switch_row(box, "conveyor_remote", "Control from phones and PCs",
+                        "Run, stop, speed and direction from the web app and Android "
+                        "app. Off unless you're sure nobody can be caught by the belt.")
+        r = self.row(box, "Port", "The conveyor's own Arduino, not the stack light's")
+        self.conveyor_port_box = ctk.CTkComboBox(r, values=[], width=150,
+                                                 command=self.set_conveyor_port,
+                                                 font=self.font(12), dropdown_font=self.font(12))
+        self.conveyor_port_box.pack(side="right")
+        ctk.CTkButton(r, text="\u21bb", width=30, height=28, corner_radius=8,
+                      fg_color="transparent", hover_color=CARD_BORDER, text_color=MUTED,
+                      font=self.font(14), command=self.refresh_conveyor_ports).pack(side="right", padx=4)
+        self.refresh_conveyor_ports()
+        self.conveyor_status = PlainLabel(box, text="", font=self.font(11), text_color=MUTED,
+                                          anchor="w", wraplength=300, justify="left")
+        self.conveyor_status.pack(fill="x", padx=14, pady=(0, 10))
+        r = self.row(box, "Conveyor program", "For a new board (Uno or Nano)")
+        self.conveyor_flash_btn = self.action_button(r, "Install on Arduino",
+                                                     self.install_conveyor_firmware, 165)
+        self.conveyor_flash_btn.pack(side="right")
+        self.conveyor_flash_status = self.note(box, "", pady=(0, 4))
+        self.note(box, "Wiring: STEP to D3, DIR to D4, ENA to D5 (or leave it unwired), a "
+                       "Run/Stop button from D2 to GND, the foot-pedal relay on D8 and an "
+                       "e-stop on D7. The sketch (Arduino sketches › Show) has the details.",
+                  pady=(4, 10))
 
         # --- Windows
         box = self.section(body, OS_NAME, "windows")
@@ -4128,9 +4606,18 @@ class App:
     def _prebuild_settings(self):
         """Build Settings in the background after start-up, then park it (a
         separate step, so the window stays responsive in between). Started as
-        the pill, the window isn't shown yet: it's parked when first opened."""
+        the pill, the window isn't shown yet: it's parked a moment after the
+        window first shows (see _root_mapped)."""
         self.ensure_page("settings")
-        self.root.after(300, lambda: self.root.winfo_viewable() and self.park_settings())
+        self.root.after(300, self._park_if_hidden)
+
+    def _park_if_hidden(self):
+        """Lay Settings out under the Home page, if the window shows and that
+        hasn't happened yet (otherwise the first opening takes ~1.8 s)."""
+        page = getattr(self, "settings_page", None)
+        if (page is not None and self.root.winfo_viewable()
+                and page.winfo_manager() != "place" and self.page != "settings"):
+            self.park_settings()
 
     def _root_resized(self, event):
         """The window was resized while Settings shows: resize the page once
@@ -4147,6 +4634,39 @@ class App:
         self._resize_job = None
         if self.page == "settings":
             self.park_settings()
+
+    def chime_sound(self):
+        """Which sound the job-finished chime plays (see DEFAULTS)."""
+        snd = self.s.get("chime_sound") or ""
+        has_file = bool(self.s["chime_file"]) and os.path.exists(self.s["chime_file"])
+        if snd == "file" or (snd == "" and has_file):
+            return "file" if has_file else "system"
+        return snd if snd in tones.NAMES else "system"
+
+    def chime_path(self):
+        """The file to play for the chime ("" = the system chime)."""
+        snd = self.chime_sound()
+        if snd == "file":
+            return self.s["chime_file"]
+        return tones.path_for(snd, TONES_DIR) or "" if snd in tones.NAMES else ""
+
+    def _chime_options(self):
+        opts = {"system": f"{OS_NAME} chime", **tones.NAMES}
+        f = self.s["chime_file"]
+        if f and os.path.exists(f):
+            name = os.path.basename(f)
+            opts["file"] = "\u266a " + (name if len(name) <= 18 else name[:16] + "\u2026")
+        return opts
+
+    def pick_chime_sound(self, text):
+        """A sound picked in the menu: saved, switched on and played."""
+        back = {t: v for v, t in self._chime_options().items()}
+        self.s["chime_sound"] = back.get(text, "system")
+        self.s["chime"] = True          # picking a sound means you want to hear it
+        self.chime_var.set(True)
+        save_settings(self.s)
+        self.show_chime_name()
+        play_chime(self.chime_path())
 
     def choose_chime(self):
         """Let the user pick a sound file for the job-finished chime. The file
@@ -4173,6 +4693,7 @@ class App:
             return
         self._remove_sounds(keep=dest)
         self.s["chime_file"] = dest
+        self.s["chime_sound"] = "file"
         self.s["chime"] = True          # picking a sound means you want to hear it
         self.chime_var.set(True)
         save_settings(self.s)
@@ -4184,6 +4705,8 @@ class App:
         stop_sound()
         self._remove_sounds(keep=None)
         self.s["chime_file"] = ""
+        if self.s.get("chime_sound") in ("", "file"):
+            self.s["chime_sound"] = "system"
         save_settings(self.s)
         self.show_chime_name()
 
@@ -4199,11 +4722,17 @@ class App:
             pass
 
     def show_chime_name(self):
-        """Show which sound is chosen under the chime row."""
+        """Show which sound is chosen in the menu, and the own file (if any)
+        under the chime row."""
         f = self.s["chime_file"]
         custom = bool(f) and os.path.exists(f)
-        self.chime_name.configure(text="\u266a  " + os.path.basename(f) if custom
-                                  else f"{OS_NAME} default chime  \u00b7  choose an MP3 to use your own")
+        opts = self._chime_options()
+        self.chime_menu.configure(values=list(opts.values()))
+        self.chime_menu.set(opts[self.chime_sound()])
+        name = os.path.basename(f) if custom else ""
+        self.chime_name.configure(text=("Your own: " + (name if len(name) <= 24 else
+                                                        name[:22] + "\u2026"))
+                                  if custom else "Or use your own MP3 or WAV")
         self.chime_reset_btn.configure(state="normal" if custom else "disabled")
 
     # ------------------------------------------------------- notifications
@@ -4537,35 +5066,36 @@ class App:
             self.report_status.configure(text="Sending…", text_color=MUTED)
 
     def _job_label(self):
-        """A second line naming the file and customer for job messages, or ""."""
-        bits = [b for b in (self.job_name or self.file_name, self.s["client"]) if b]
-        return ("\n" + " · ".join(bits)) if bits else ""
+        """The job's title for a job message (and its customer, with "More
+        detail in job messages" on), or ""."""
+        bits = [self.job_name or self.file_name]
+        if self.s["notify_details"]:
+            bits.append(self.s["client"])
+        return " · ".join(b for b in bits if b)
 
     def _notify_change(self, old, new):
         """Turn a status change into the right notification: started, paused,
-        finished (with run time, cost and today's total) or lost
-        (disconnected mid-job). Called by set_state when a change is final."""
+        finished or lost (disconnected mid-job). Each says the status (its
+        title) and the job's title; no prices. "More detail in job messages"
+        adds the customer, run time and today's total. Called by set_state
+        when a change is final."""
         job = ("busy", "paused")
+        name = self._job_label()
         if new == "busy" and old not in job:
-            self.notify("started", "▶ " + "Job started",
-                        "The laser is running." + self._job_label())
+            self.notify("started", "▶ " + "Job started", name or "The laser is running.")
         elif old == "busy" and new == "paused":
-            self.notify("paused", "⏸ " + "Job paused",
-                        "The job is waiting for you." + self._job_label())
+            self.notify("paused", "⏸ " + "Job paused", name or "The job is waiting for you.")
         elif old in job and new in ("ready", "framing"):
-            run = (self.runlog.jobs[-1]["run"] if not self.test_mode and self.runlog.jobs
-                   else (self.last_job or 0))
-            body = f"Run time {fmt_human(run)}"
-            rate = cost_per_hour(self.s["costs"])
-            if rate > 0:
-                body += f"  ·  cost {self.s['costs']['currency']}{run * rate / 3600:,.2f}"
-            body += (f"\nToday so far: "
-                     f"{fmt_human(self.runlog.run_on(date.today(), time.time()))}")
-            body += self._job_label()
+            body = name or "The laser is free."
+            if self.s["notify_details"]:
+                run = (self.runlog.jobs[-1]["run"] if not self.test_mode and self.runlog.jobs
+                       else (self.last_job or 0))
+                body += (f"\nRun time {fmt_human(run)}  ·  today so far "
+                         f"{fmt_human(self.runlog.run_on(date.today(), time.time()))}")
             self.notify("finished", "✅ " + "Job finished", body, photo=True)
         elif old in job and new == "disconnected":
             self.notify("lost", "⚠ " + "Laser disconnected",
-                        "LightBurn lost the laser during a job." + self._job_label())
+                        name or "LightBurn lost the laser during a job.")
 
     def set_appearance(self, value):
         """Switch between System / Light / Dark. CustomTkinter widgets follow by
@@ -4590,11 +5120,181 @@ class App:
     # - both: HybridDetector, the screen when visible plus the API
     DETECT_MODES = {"ocr": "Screen", "api": "API (2.2+)", "both": "Both"}
 
+    # ------------------------------------------------------------ follow mode
+    SOURCES = {"lightburn": "This PC's LightBurn", "follow": "Another Beacon"}
+
+    def set_source(self, label):
+        """Status comes from: this PC's LightBurn, or another Beacon."""
+        self.s["source"] = next(k for k, v in self.SOURCES.items() if v == label)
+        save_settings(self.s)
+        self.restart_detector()
+        self.show_source()
+
+    def show_source(self):
+        """Show the settings for the chosen source only."""
+        if not hasattr(self, "follow_box"):
+            return
+        want = self.follow_box if self.s["source"] == "follow" else self.lightburn_box
+        other = self.lightburn_box if want is self.follow_box else self.follow_box
+        other.pack_forget()
+        if not want.winfo_ismapped():
+            want.pack(fill="x")
+        self.show_follow_status()
+
+    def _build_follow_box(self, box):
+        """Follow mode's settings: find the other Beacon, log in, status."""
+        self.note(box, "This PC shows the status of a Beacon on another PC (the one at the "
+                       "laser), with its own stack light, buzzer and sounds. On that Beacon, "
+                       "turn on the web app (Settings › Phone & Wi-Fi), set a password and "
+                       "press Allow on Wi-Fi.", pady=(2, 6))
+        r = self.row(box, "Beacon to follow", None)
+        self.follow_find_btn = self.action_button(r, "Find", self.find_beacons_click, 70)
+        self.follow_find_btn.pack(side="right")
+        self.follow_found_box = PlainFrame(box)
+        self.follow_found_box.pack(fill="x")
+        PlainLabel(box, text="Address (found, or type it: 192.168.1.20:8765)", font=self.font(11),
+                   text_color=MUTED, anchor="w").pack(fill="x", padx=14, pady=(6, 2))
+        addr = (f"{self.s['follow_host']}:{self.s['follow_port']}"
+                if self.s["follow_host"] else "")
+        self.follow_addr = ctk.CTkEntry(box, height=30, font=self.font(12),
+                                        placeholder_text="IP address:port")
+        if addr:
+            self.follow_addr.insert(0, addr)
+        self.follow_addr.pack(fill="x", padx=14)
+        PlainLabel(box, text="Its web app password", font=self.font(11), text_color=MUTED,
+                   anchor="w").pack(fill="x", padx=14, pady=(8, 2))
+        r = PlainFrame(box)
+        r.pack(fill="x", padx=14)
+        self.follow_pw = ctk.CTkEntry(r, height=30, show="\u2022", font=self.font(12))
+        self.follow_pw.pack(side="left", fill="x", expand=True)
+        self.follow_pw.bind("<Return>", lambda e: self.follow_connect())
+        self.follow_connect_btn = ctk.CTkButton(r, text="Connect", width=90, height=30,
+                                                corner_radius=8, font=self.font(12, "bold"),
+                                                command=self.follow_connect)
+        self.follow_connect_btn.pack(side="left", padx=(6, 0))
+        self.follow_status = self.note(box, "", pady=(8, 12))
+
+    def find_beacons_click(self):
+        """Find: look for Beacons on the network in the background."""
+        self.follow_find_btn.configure(state="disabled", text="\u2026")
+        self._follow_say(text="Looking for Beacons on this network\u2026",
+                                     text_color=MUTED)
+        skip = set()
+        if self.dash.running():
+            skip = {(ip, self.dash.port) for ip in webdash.local_addresses()}
+        ports = tuple(dict.fromkeys([8765, int(self.s["dash_port"] or 8765)]))
+
+        def work():
+            found = find_beacons(ports, skip)
+            self._on_ui(lambda: self._show_found(found))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_found(self, found):
+        self.follow_find_btn.configure(state="normal", text="Find")
+        box = self.follow_found_box
+        for w in box.winfo_children():
+            w.destroy()
+        if not found:
+            self._follow_say(
+                text="No Beacon found. On the Beacon at the laser, turn on the web app and "
+                     "press Allow on Wi-Fi, or type its address below.", text_color=AMBER)
+            return
+        self._follow_say(text=f"Found {len(found)}. Pick one, enter its password "
+                                          "and press Connect.", text_color=MUTED)
+        for f in found:
+            ctk.CTkButton(box, text=f"{f['name']}   \u00b7  {f['host']}:{f['port']}",
+                          anchor="w", height=30, corner_radius=8, fg_color="transparent",
+                          hover_color=CARD_BORDER, text_color=ACCENT, font=self.font(12),
+                          command=lambda f=f: self._pick_found(f)).pack(fill="x", padx=8)
+
+    def _pick_found(self, f):
+        self.follow_addr.delete(0, "end")
+        self.follow_addr.insert(0, f"{f['host']}:{f['port']}")
+        self._found_name = f["name"]
+        self.follow_pw.focus_set()
+
+    def follow_connect(self):
+        """Connect: log in to the other Beacon (in the background) and follow it."""
+        text = self.follow_addr.get().strip().replace("http://", "").strip("/")
+        host, _, port = text.rpartition(":") if ":" in text else (text, "", "8765")
+        try:
+            port = int(port)
+        except ValueError:
+            host, port = "", 0
+        if not host or not 0 < port < 65536:
+            return self._follow_say(text="Type the address like 192.168.1.20:8765.",
+                                                text_color=RED)
+        pw = self.follow_pw.get()
+        if not pw:
+            return self._follow_say(text="Enter the other Beacon's web app password.",
+                                                text_color=RED)
+        self.follow_connect_btn.configure(state="disabled")
+        self._follow_say(text="Connecting\u2026", text_color=MUTED)
+        device = f"{socket.gethostname()} (Beacon)"
+
+        def work():
+            token, why = beacon_login(host, port, pw, device)
+            name = getattr(self, "_found_name", "") or host
+            try:
+                status, me = beacon_get(host, port, "/api/me", token) if token else (0, {})
+                name = str(me.get("host") or me.get("name") or name)[:60]
+            except (OSError, ValueError):
+                pass
+            self._on_ui(lambda: self._follow_connected(host, port, token, why, name))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _follow_connected(self, host, port, token, why, name):
+        self.follow_connect_btn.configure(state="normal")
+        if not token:
+            return self._follow_say(text=why, text_color=RED)
+        self.follow_pw.delete(0, "end")
+        for w in self.follow_found_box.winfo_children():
+            w.destroy()
+        self._follow_say(f"✓ Connected to Beacon on {name}. This PC now shows its status.")
+        self.s.update(source="follow", follow_host=host, follow_port=port,
+                      follow_token=token, follow_name=name)
+        save_settings(self.s)
+        self.source_seg.set(self.SOURCES["follow"])
+        self.restart_detector()
+        self.show_source()
+
+    def _follow_say(self, text, text_color=MUTED):
+        """A message from Find or Connect: kept for a few seconds before the
+        live status line takes over again."""
+        self._follow_said = time.time()
+        self.follow_status.configure(text=text, text_color=text_color)
+
+    def show_follow_status(self):
+        """The line under Connect: who is followed and whether it answers."""
+        if not hasattr(self, "follow_status") or self.s["source"] != "follow":
+            return
+        if self.follow_connect_btn.cget("state") == "disabled" or \
+                self.follow_find_btn.cget("state") == "disabled":
+            return                      # busy connecting or searching
+        if time.time() - getattr(self, "_follow_said", 0) < 6:
+            return                      # a message from Find / Connect is showing
+        d = self.detector
+        name = self.s["follow_name"] or self.s["follow_host"]
+        if not self.s["follow_token"]:
+            text, color = "Not connected yet: Find (or type) the Beacon, enter its password, Connect.", MUTED
+        elif not isinstance(d, FollowDetector) or d.ok is None:
+            text, color = f"Connecting to {name}\u2026", MUTED
+        elif d.ok:
+            text, color = f"\u2713 Following Beacon on {name} ({self.s['follow_host']})", MUTED
+        else:
+            text, color = self.last_msg.get("note") or f"Can't reach {name}", AMBER
+        if self.follow_status.cget("text") != text:
+            self.follow_status.configure(text=text, text_color=color)
+
     def make_detector(self):
         """A new (not yet started) detector for the chosen mode. Without OCR,
         Both falls back to API. on_trust saves settings when the API reader
         learns a trustworthy device; it's posted to the UI thread, since the
         detector thread mustn't write settings while the UI might be."""
+        if self.s["source"] == "follow":
+            return FollowDetector(self.q, self.s["interval"], self.s["follow_host"],
+                                  self.s["follow_port"], self.s["follow_token"],
+                                  self.s["follow_name"])
         mode = self.s["detect_mode"]
         if mode == "both" and self.ocr is None:
             mode = "api"
@@ -4613,7 +5313,8 @@ class App:
         self.detector = self.make_detector()
         self.detector.start()
         self.unreadable_since = None
-        self.sub_lbl.configure(text="Looking for LightBurn…")
+        self.sub_lbl.configure(text="Looking for LightBurn…" if self.s["source"] != "follow"
+                               else "Connecting to the other Beacon…")
 
     def set_detect_mode(self, label):
         """A Detection mode button was pressed: save it and switch readers at
@@ -4746,6 +5447,224 @@ class App:
         self.arduino.port = value
         save_settings(self.s)
 
+    # ------------------------------------------------------------- conveyor
+    # A second Arduino running conveyor_line.ino drives a stepper conveyor.
+    # The board times the motor itself; Beacon starts, stops and adjusts it
+    # through beacon/conveyor.py and shows its state on the main screen.
+    CONVEYOR_PANEL_H = 104      # the main screen's conveyor panel, for the window height
+
+    def apply_conveyor_link(self):
+        """Pass the conveyor settings to its link. The stack light's Auto-detect
+        keeps off the conveyor's port, and the conveyor stays off if its port
+        is the one chosen for the stack light."""
+        c = self.conveyor
+        c.port = self.s["conveyor_port"]
+        c.speed, c.direction = self.s["conveyor_speed"], self.s["conveyor_dir"]
+        c.enabled = bool(self.s["conveyor_on"]) and c.port != self.s["port"]
+        self.arduino.avoid = {c.port} if c.enabled and c.port else set()
+        c.wake.set()
+
+    def apply_conveyor(self):
+        """The Conveyor control switch: start or stop the link and show or hide
+        the main screen's panel (switching it off stops the belt)."""
+        self.apply_conveyor_link()
+        self.rebuild_conveyor_panel()
+        self.rebuild_relay_panel()          # also sizes the window for the panel
+
+    def refresh_conveyor_ports(self):
+        """Fill the conveyor's Port list (the ↻ button). The saved port stays
+        listed even if it's unplugged."""
+        ports = [dev for dev, _ in list_ports()]
+        current = self.s["conveyor_port"]
+        if current and current not in ports:
+            ports.append(current)
+        self.conveyor_port_box.configure(values=ports or ["No ports found"])
+        self.conveyor_port_box.set(current or "Choose…")
+
+    def set_conveyor_port(self, value):
+        """A port was picked for the conveyor."""
+        if value == "No ports found":
+            return
+        self.s["conveyor_port"] = value
+        save_settings(self.s)
+        self.apply_conveyor_link()
+
+    def conveyor_problem(self):
+        """Why the conveyor can't be used right now, in words, or ""."""
+        if not HAVE_SERIAL:
+            return "pyserial isn't installed."
+        port = self.s["conveyor_port"]
+        if not port:
+            return "Choose the conveyor's port in Settings › Conveyor."
+        if port == self.s["port"] or port == self.arduino._open_port:
+            return f"{port} is the stack light's Arduino: choose the conveyor's own port."
+        return ""
+
+    def show_conveyor_status(self):
+        """The line under the conveyor's Port in Settings."""
+        if not hasattr(self, "conveyor_status"):
+            return
+        text = (self.conveyor_problem() or self.conveyor.status) if self.s["conveyor_on"] else "Off"
+        if self.conveyor_status.cget("text") != text:
+            self.conveyor_status.configure(text=text)
+
+    def install_conveyor_firmware(self):
+        """Settings › Conveyor › Install on Arduino: put conveyor_line.ino
+        (firmware/conveyor_line.hex) on the conveyor's Uno or Nano."""
+        if getattr(self, "_flashing", False):
+            return
+        label = self.conveyor_flash_status
+        problem = self.conveyor_problem()
+        if problem:
+            label.configure(text=problem, text_color=RED)
+            return
+        hex_path = os.path.join(FIRMWARE_DIR, "conveyor_line.hex")
+        if not os.path.exists(hex_path):
+            label.configure(text="The conveyor program is missing from this copy of Beacon. "
+                                 "Reinstall Beacon.", text_color=RED)
+            return
+        port = self.s["conveyor_port"]
+        if not messagebox.askyesno(
+                APP_NAME, f"Install the conveyor program on the Arduino on {port}?\n\n"
+                          "This replaces whatever program is on it now. It takes about "
+                          "20 seconds; don't unplug it meanwhile.", parent=self.root):
+            return
+        self.upload_firmware(port, hex_path, self.conveyor, self.conveyor_flash_btn, label,
+                             "Turn on Conveyor control above if it's off.")
+
+    def build_conveyor_panel(self, page):
+        """The main screen's conveyor controls: Run/Stop, speed − +, direction,
+        a pedal test and a status line. Packed by rebuild_conveyor_panel()."""
+        box = self.conveyor_panel = ctk.CTkFrame(page, fg_color=CARD, corner_radius=12,
+                                                 border_width=1, border_color=CARD_BORDER)
+        head = ctk.CTkFrame(box, fg_color="transparent")
+        head.pack(fill="x", padx=12, pady=(8, 0))
+        ctk.CTkLabel(head, text="Conveyor", font=self.font(12, "bold"), text_color=TEXT,
+                     height=20).pack(side="left")
+        self.conv_state_lbl = ctk.CTkLabel(head, text="", font=self.font(11),
+                                           text_color=MUTED, height=20)
+        self.conv_state_lbl.pack(side="right")
+        row = ctk.CTkFrame(box, fg_color="transparent")
+        row.pack(fill="x", padx=10, pady=(6, 10))
+        self.conv_run_btn = ctk.CTkButton(row, text="Run", width=72, height=34, corner_radius=10,
+                                          font=self.font(13, "bold"), command=self.conveyor_toggle)
+        self.conv_run_btn.pack(side="left")
+        small = dict(width=30, height=34, corner_radius=10, fg_color="transparent",
+                     hover_color=CARD_BORDER, text_color=TEXT, font=self.font(15))
+        ctk.CTkButton(row, text="\u2212", command=lambda: self.conveyor_speed_step(-1),
+                      **small).pack(side="left", padx=(8, 0))
+        self.conv_speed_lbl = ctk.CTkLabel(row, text="", width=52, font=self.font(12),
+                                           text_color=TEXT)
+        self.conv_speed_lbl.pack(side="left")
+        ctk.CTkButton(row, text="+", command=lambda: self.conveyor_speed_step(1),
+                      **small).pack(side="left")
+        self.conv_dir_btn = ctk.CTkButton(row, text="", command=self.conveyor_flip_dir,
+                                          **dict(small, width=38))
+        self.conv_dir_btn.pack(side="left", padx=(4, 0))
+        self.conv_pedal_btn = ctk.CTkButton(row, text="Pedal", width=54, height=34,
+                                            corner_radius=10, fg_color="transparent",
+                                            hover_color=CARD_BORDER, text_color=MUTED,
+                                            font=self.font(12), command=self.conveyor_pedal_test)
+        self.conv_pedal_btn.pack(side="right")
+        self._conv_key = None
+
+    def rebuild_conveyor_panel(self):
+        """Show the conveyor panel above the footer while Conveyor control is
+        on, hide it otherwise."""
+        p = self.conveyor_panel
+        if self.s["conveyor_on"]:
+            if not p.winfo_manager():
+                p.pack(fill="x", padx=15, pady=(0, 8), before=self.home_foot)
+            self._conv_key = None
+            self.update_conveyor_panel()
+        elif p.winfo_manager():
+            p.pack_forget()
+
+    def conveyor_state(self):
+        """The board's latest state, or None when it's not answering."""
+        st = self.conveyor.state
+        return st if st and time.time() - st["time"] < 3 else None
+
+    def update_conveyor_panel(self):
+        """Bring the panel up to date (every render while it's on)."""
+        st = self.conveyor_state()
+        problem = self.conveyor_problem()
+        color = MUTED
+        if problem or st is None:
+            text = ("Set up in Settings › Conveyor" if problem else
+                    "Connecting…" if self.conveyor.status.startswith("Connecting") else
+                    "Not connected · see Settings")
+        elif st["estop"] == "open":
+            text, color = "E-stop open", RED
+        elif st["state"] == "run":
+            text, color = f"Running · {st['speed']}/s", GREEN
+        elif st["state"] == "stopping":
+            text = "Stopping…"
+        else:
+            text = "Stopped"
+        running = st is not None and st["state"] == "run"
+        moving = st is not None and st["speed"] > 0
+        key = (text, color, running, moving, st is not None,
+               self.s["conveyor_speed"], self.s["conveyor_dir"])
+        if key == self._conv_key:
+            return
+        self._conv_key = key
+        self.conv_state_lbl.configure(text=text, text_color=color)
+        self.conv_run_btn.configure(
+            text="Stop" if running else "Run",
+            fg_color=RED if running else ACCENT,
+            hover_color=blend(RED if running else pick(ACCENT), "#000000", 0.15),
+            state="normal" if st is not None and st["estop"] != "open" or running else "disabled")
+        self.conv_speed_lbl.configure(text=f"{self.s['conveyor_speed']}/s")
+        self.conv_dir_btn.configure(text="\u2192" if self.s["conveyor_dir"] else "\u2190",
+                                    state="disabled" if moving else "normal")
+        self.conv_pedal_btn.configure(state="normal" if st is not None and not moving
+                                      else "disabled")
+
+    def conveyor_toggle(self):
+        """Run / Stop."""
+        st = self.conveyor_state()
+        self.conveyor.send("stop" if st and st["state"] == "run" else "run")
+
+    def conveyor_speed_step(self, sign):
+        """− / +: change the speed in steps that suit its size, 100-6000/s."""
+        v = int(self.s["conveyor_speed"])
+        base = v if sign > 0 else v - 1
+        step = 50 if base < 500 else 100 if base < 2000 else 250
+        v = max(100, min(6000, v + sign * step))
+        self.s["conveyor_speed"] = v
+        save_settings(self.s)
+        self.conveyor.speed = v
+        self.conveyor.send(f"speed {v}")
+        self.update_conveyor_panel()
+
+    def conveyor_flip_dir(self):
+        """The direction arrow (only while the belt is still)."""
+        st = self.conveyor_state()
+        if st and st["speed"] > 0:
+            return
+        d = 0 if self.s["conveyor_dir"] else 1
+        self.s["conveyor_dir"] = d
+        save_settings(self.s)
+        self.conveyor.direction = d
+        self.conveyor.send(f"dir {d}")
+        self.update_conveyor_panel()
+
+    def conveyor_pedal_test(self):
+        """Pedal: one press of the laser's foot pedal through the conveyor
+        board's relay, after a warning. The board refuses while the belt moves."""
+        st = self.conveyor_state()
+        if not st:
+            return
+        if st["speed"] > 0:
+            messagebox.showinfo(APP_NAME, "Stop the conveyor first.", parent=self.root)
+            return
+        if messagebox.askyesno(
+                APP_NAME, "Press the laser's foot pedal now?\n\nThis starts the job loaded in "
+                          "LightBurn. Only do this with the enclosure closed and nobody near "
+                          "the beam.", icon="warning", parent=self.root):
+            self.conveyor.send("pulse")
+
     def install_firmware(self):
         """The "Install on Arduino" button: upload Beacon's stack light sketch
         (the firmware file matching the two choices above it) to the Uno, with
@@ -4764,7 +5683,7 @@ class App:
                                              "of Beacon. Reinstall Beacon.", text_color=RED)
             return
         port = (self.s["port"] if self.s["port"] != "Auto-detect"
-                else self.arduino._open_port or find_arduino_port())
+                else self.arduino._open_port or find_arduino_port(self.arduino.avoid))
         if not port:
             self.flash_status.configure(text="No Arduino found. Plug it in with a USB cable "
                                              "(one that carries data), then try again.",
@@ -4775,24 +5694,30 @@ class App:
                           "This replaces whatever program is on it now. It takes about "
                           "20 seconds; don't unplug it meanwhile.", parent=self.root):
             return
+        self.upload_firmware(port, hex_path, self.arduino, self.flash_btn, self.flash_status,
+                             "Turn on Send status to Arduino above if it's off.")
+
+    def upload_firmware(self, port, hex_path, link, button, label, done_hint):
+        """Upload a firmware file to the board on `port` with beacon/flasher.py,
+        for Install on Arduino (stack light or conveyor). `link` lets go of the
+        port meanwhile (only one program can use it) and takes it back after.
+        Runs on a thread and reports to `label` through _on_ui."""
         self._flashing = True
-        self.flash_btn.configure(state="disabled")
-        self.flash_status.configure(text="Starting…", text_color=AMBER)
+        button.configure(state="disabled")
+        label.configure(text="Starting…", text_color=AMBER)
 
         def progress(fraction, text):
-            self._on_ui(lambda: self.flash_status.configure(
+            self._on_ui(lambda: label.configure(
                 text=f"{text} {fraction:.0%}" if 0 < fraction < 1 else text, text_color=AMBER))
 
         def work():
-            link = self.arduino
             link.held.clear()
             link.hold = True                    # the link closes the port...
             link.wake.set()
             link.held.wait(5)                   # ...within a couple of seconds
             try:
                 size = flasher.upload(port, hex_path, progress)
-                result = (f"✓ Installed on {port} ({size // 1024} KB). Turn on Send status "
-                          "to Arduino above if it's off.", MUTED)
+                result = (f"✓ Installed on {port} ({size // 1024} KB). {done_hint}", MUTED)
             except flasher.FlashError as e:
                 result = (str(e), RED)
             except Exception as e:              # never leave the button stuck
@@ -4801,14 +5726,14 @@ class App:
             finally:
                 link.hold = False
                 link.wake.set()
-            self._on_ui(lambda: self._firmware_done(*result))
+            self._on_ui(lambda: self._firmware_done(button, label, *result))
         threading.Thread(target=work, daemon=True).start()
 
-    def _firmware_done(self, text, color):
+    def _firmware_done(self, button, label, text, color):
         """Install on Arduino finished (on the UI thread)."""
         self._flashing = False
-        self.flash_btn.configure(state="normal")
-        self.flash_status.configure(text=text, text_color=color)
+        button.configure(state="normal")
+        label.configure(text=text, text_color=color)
 
     # ---------------------------------------------------------- test mode
     def set_test(self, on):
@@ -4902,6 +5827,8 @@ class App:
                     self.relay_panel.grid_columnconfigure(col, weight=1, uniform="relay")
                 extra = ((len(used) + cols - 1) // cols) * 52
         self.update_relays()
+        if self.s["conveyor_on"]:
+            extra += self.CONVEYOR_PANEL_H
         # Grow the window so the orb keeps its room
         self._min_h = 500 + extra
         if self.page == "stats":
@@ -5158,12 +6085,13 @@ class App:
         if self.checklog.enabled:
             self.checklog.save()
         self.detector.stop_evt.set()
-        for link in (self.arduino, self.netlight):
-            link.enabled = False
+        for link in (self.arduino, self.netlight, self.conveyor):
+            link.enabled = False        # the conveyor link stops the belt as it closes
             link.stop_evt.set()
             link.wake.set()
-        if self.arduino.is_alive():
-            self.arduino.join(timeout=1.5)
+        for link in (self.arduino, self.conveyor):
+            if link.is_alive():
+                link.join(timeout=1.5)
         self.root.destroy()
 
     # ------------------------------------------------------------ updates
@@ -5319,7 +6247,10 @@ class App:
             self.job_start = None
             self.progress = None
             if self.s["chime"] and new in ("ready", "framing") and not self.muted():
-                play_chime(self.s["chime_file"])
+                play_chime(self.chime_path())
+            if new in ("ready", "framing"):     # web app devices with sound on play theirs
+                self.dash.post_event("finished", name=self.job_name or "",
+                                     test=bool(self.test_mode))
             if new in ("ready", "framing"):
                 self.idle_since, self.free_sent = now, False
         if new == "busy" and old not in job:
@@ -5360,15 +6291,6 @@ class App:
             "disconnected": b"D" if blink else b"d",
         }.get(self.state, b"U")
 
-    def time_left(self):
-        """Estimated seconds left from the % done and the running time so far."""
-        p = self.progress
-        cur = self.runlog.current(time.time())
-        run = cur["run"] if cur else (time.time() - self.job_start if self.job_start else 0)
-        if p is None or not 2 <= p <= 99 or run < 10:
-            return None
-        return run * (100 - p) / p
-
     def last_job_time(self):
         """Run time of the last job, including one that just stopped and is
         still settling (finished JOB_END_GRACE seconds later)."""
@@ -5382,8 +6304,9 @@ class App:
         return self.last_job
 
     def subtitle(self):
-        """The line under the big status word on the Home page: job timer, % and
-        time left while running; the last job's time when ready or framing;
+        """The line under the big status word on the Home page: job timer and %
+        while running (no "time left": a guess from the % was never reliable);
+        the last job's time when ready or framing;
         and otherwise a hint about why the status can't be seen."""
         st = self.state
         if st == "busy":
@@ -5392,9 +6315,6 @@ class App:
                 text += f"  \u00b7  {fmt_duration(time.time() - self.job_start)}"
             if self.progress is not None and 0 < self.progress < 100:
                 text += f"  \u00b7  {self.progress}%"
-                left = self.time_left()
-                if left:
-                    text += f"  \u00b7  ~{fmt_human(left)} left"
             return text
         if st == "paused":
             return "Job paused"
@@ -5569,14 +6489,18 @@ class App:
                 self.ard_dot.configure(text="")
                 self.ard_lbl.configure(text="")
             self.update_banners()
+            if self.s["conveyor_on"]:
+                self.update_conveyor_panel()
             if self.page in self.subpages or self.page == "relays":
                 self.refresh_subpage_status()
             if self.page == "wizard":
                 self.update_wizard_live()
             if self.page == "settings":
                 self.port_status.configure(text=self.arduino.status)
+                self.show_conveyor_status()
                 self.update_check_summary()
                 self.show_api_status()
+                self.show_follow_status()
                 self.demo_btn.configure(
                     text=f"Test job running · {max(0, int(self.demo_end - time.time() + 0.99))} s"
                          "  (click to finish)" if self.demo_end else "Run a 10 s test job")
@@ -5679,7 +6603,7 @@ class App:
         s, st = self.s, self.state
         if s.get("mute_until") and now > float(s["mute_until"]):
             self.unmute()
-        label = self._job_label()
+        label = ("\n" + self._job_label()) if self._job_label() else ""   # on its own line
         # --- long / unusual / long-paused jobs
         if st in ("busy", "paused"):
             run = self._job_run(now)
@@ -5746,18 +6670,30 @@ class App:
         self.process_inputs(now)
         # --- Wi-Fi light settings can change in Settings at any time
         self.netlight.enabled, self.netlight.host = bool(s["wifi_on"]), s["wifi_host"]
-        # --- what the phone dashboard shows
+        # --- what the web app shows (a snapshot: its server threads only read this)
         color, title, _ = look(st)
         midnight = datetime.combine(date.today(), datetime.min.time()).timestamp()
+        in_job = st in ("busy", "paused")
         self._dash_snapshot = {
+            "state": st or "none", "test": bool(self.test_mode),
             "title": title, "subtitle": self.subtitle(), "color": color,
+            "job_name": self.job_name if in_job else "",
             "progress": (self.progress if st == "busy" and self.progress is not None
                          and 0 < self.progress < 100 else None),
+            "elapsed": round(self._job_run(now)) if in_job else 0,
+            "blink": bool(s["blink"]), "animate": bool(s["animate"]),
+            "appearance": s["appearance"],
             "today": fmt_human(self.runlog.run_on(date.today(), now)),
             "jobs_today": len(self.runlog.jobs_between(midnight, now + 1, now)),
             "relays": [{"index": i, "name": r["name"], "on": self.relay_on[i],
                         "auto": r["auto"] != "manual" and self.relay_override[i] is None}
-                       for i, r in enumerate(s["relays"]) if r["use"]]}
+                       for i, r in enumerate(s["relays"]) if r["use"]],
+            "conveyor": self.web_conveyor()}
+        wanted = now - getattr(self, "_stats_wanted", 0) < 60
+        if self.dash.running() and wanted and (now - self._dash_stats_at > 10
+                                               or not self._dash_stats):
+            self._dash_stats_at = now
+            self._dash_stats = self.build_dash_stats(now)
         # Hovering the tray icon shows the current status.
         tip = f"{WINDOW_TITLE} — {title}"
         if tip != getattr(self, "_tray_tip", None):
@@ -5788,7 +6724,7 @@ class App:
             self.alarm_text, self.app_alarm = "", False
             return
         inp, s, alarms = link.inputs, self.s, []
-        label = self._job_label()
+        label = ("\n" + self._job_label()) if self._job_label() else ""   # on its own line
         # fire / smoke: the board sounds its own alarm too, even if the PC fails
         fire = bool(s["sensor_fire"] and inp["fire"])
         if fire and not self.fire_active:
@@ -5897,16 +6833,199 @@ class App:
         UI thread, so the server never reads live UI state."""
         return dict(self._dash_snapshot)
 
+    def dash_stats(self):
+        """The web app's Stats tab (server thread): a copy of the snapshot that
+        monitor() rebuilds every 10 seconds on the UI thread, while someone
+        has asked for it in the last minute (no work when nobody looks)."""
+        self._stats_wanted = time.time()
+        return dict(self._dash_stats)
+
+    def web_conveyor(self):
+        """The conveyor for the web app: None unless it's on and remote control
+        is allowed in Settings › Conveyor."""
+        s = self.s
+        if not (s["conveyor_on"] and s["conveyor_remote"]):
+            return None
+        st = self.conveyor_state()
+        return {"connected": st is not None, "running": bool(st and st["state"] == "run"),
+                "stopping": bool(st and st["state"] == "stopping"),
+                "moving": bool(st and st["speed"] > 0),
+                "estop": bool(st and st["estop"] == "open"),
+                "speed": int(s["conveyor_speed"]), "dir": int(s["conveyor_dir"])}
+
+    def build_dash_stats(self, now):
+        """Everything the Statistics page shows, as data the web app draws
+        itself (UI thread): the cards' numbers, run time per day (and per hour
+        of each day, for the time-of-day charts and the heatmap), the costs,
+        the last 500 jobs, maintenance and the quote defaults."""
+        s = self.s
+        log = self.runlog
+        jobs = log.all_jobs(now)
+        hourly = hourly_buckets([seg for j in jobs for seg in j["seg"]])
+        per_day = {}
+        for hr, v in hourly.items():
+            d = per_day.setdefault(hr.date().isoformat(), [0.0] * 24)
+            d[hr.hour] += v
+        counts = {}
+        for j in jobs:
+            k = datetime.fromtimestamp(j["start"]).date().isoformat()
+            counts[k] = counts.get(k, 0) + 1
+        days = [[k, round(sum(per_day.get(k, [0])))] + [counts.get(k, 0)] +
+                [[round(x) for x in per_day[k]] if k in per_day else None]
+                for k in sorted(set(per_day) | set(counts))]
+        c = s["costs"]
+        wear = c["machine_price"] / c["lifetime_h"] if c["lifetime_h"] > 0 else 0.0
+        parts = [["Electricity", c["power_kw"] * c["kwh_price"], AMBER],
+                 ["Machine wear", wear, BLUE], ["Maintenance", c["maint_h"], GREEN],
+                 ["Labour", c["labor_h"], "#A855F7"], ["Other", c["other_h"], SLATE]]
+        open_s = self.shop_seconds(now - 7 * 86400, now)
+        week_run = log.run_between(self.week_start().timestamp(), now, now)
+        total_h = log.total_run(now) / 3600
+        return {
+            "now": now, "currency": c["currency"], "parts": parts,
+            "session": round(log.session_run_time(now)),
+            "session_open": round(now - log.session_start),
+            "util_open": round(open_s or 0), "goal_h": float(s["goal_hours"] or 0),
+            "week_run": round(week_run), "in_job": bool(log.job),
+            "days": days,
+            "jobs": [{"name": j.get("name") or "", "client": j.get("client") or "",
+                      "material": j.get("material") or "", "start": j["start"],
+                      "run": round(j.get("run", 0))} for j in jobs[-500:]],
+            "maint": [{"name": t["name"], "every": float(t["every_h"] or 0),
+                       "used": max(0.0, total_h - float(t.get("last_h", 0)))}
+                      for t in s.get("maint") or []],
+            "total_h": total_h,
+            "quote": dict(s["quote"]),
+        }
+
+    def _migrate_dash_pin(self):
+        """Earlier versions had an optional PIN in the address. A PIN of 6 or
+        more characters becomes the web app's password; shorter ones are too
+        weak, so the password must be set anew. The plain PIN is then removed
+        from settings."""
+        pin = str(self.s.get("dash_pin") or "")
+        if not pin:
+            return
+        if not self.web_auth.password_set() and len(pin) >= webdash.MIN_PASSWORD:
+            self.web_auth.set_password(pin)
+        self.s["dash_pin"] = ""
+        save_settings(self.s)
+
+    def set_web_password(self):
+        """Settings › Phone & Wi-Fi › Set password: every device must log in again."""
+        pw = self.web_pw_entry.get()
+        try:
+            self.web_auth.set_password(pw)
+        except ValueError as e:
+            self.web_pw_status.configure(text=str(e), text_color=RED)
+            return
+        self.web_pw_entry.delete(0, "end")
+        self.web_pw_status.configure(text="✓ Password set. Every device must log in again.",
+                                     text_color=MUTED)
+        self.show_web_devices()
+
+    def show_web_devices(self):
+        """List the logged-in devices with a Remove button each."""
+        box = getattr(self, "web_devices_box", None)
+        if box is None:
+            return
+        for w in box.winfo_children():
+            w.destroy()
+        devices = self.web_auth.devices()
+        if not self.web_auth.password_set():
+            PlainLabel(box, text="Set a password above first. Until then nobody can log in.",
+                       font=self.font(12), text_color=AMBER, anchor="w").pack(fill="x", padx=14)
+            return
+        if not devices:
+            PlainLabel(box, text="No devices logged in.", font=self.font(12), text_color=MUTED,
+                       anchor="w").pack(fill="x", padx=14)
+            return
+        for key, d in devices:
+            r = PlainFrame(box)
+            r.pack(fill="x", padx=14, pady=2)
+            seen = datetime.fromtimestamp(d.get("seen", 0))
+            when = (seen.strftime("today %H:%M") if seen.date() == date.today()
+                    else seen.strftime("%d %b %H:%M"))
+            PlainLabel(r, text=f"{d.get('name', 'Device')}", font=self.font(12),
+                       anchor="w").pack(side="left")
+            PlainLabel(r, text=f"  {d.get('ip', '')} · last seen {when}", font=self.font(11),
+                       text_color=MUTED, anchor="w").pack(side="left")
+            ctk.CTkButton(r, text="Remove", width=64, height=24, corner_radius=8,
+                          fg_color="transparent", hover_color=CARD_BORDER, text_color=RED,
+                          font=self.font(11),
+                          command=lambda k=key: (self.web_auth.remove_device(k),
+                                                 self.show_web_devices())).pack(side="right")
+
+    def web_logout_all(self):
+        """Log out every device (they need the password again)."""
+        self.web_auth.remove_all()
+        self.show_web_devices()
+
     def dash_command(self, name, data):
         """A button pressed on the phone (server thread): hand it to the UI
         thread. Only relay toggling is offered."""
         if name == "relay":
             self._on_ui(lambda: self._dash_toggle(int(data.get("index", -1))))
+        elif name == "conveyor":
+            self._on_ui(lambda: self._dash_conveyor(data.get("action")))
+
+    def _dash_conveyor(self, action):
+        """Run/stop, speed or direction from a phone, only when allowed (checked
+        again here, on the UI thread). The foot-pedal test stays local: it
+        can start the laser."""
+        if not (self.s["conveyor_on"] and self.s["conveyor_remote"]):
+            return
+        st = self.conveyor_state()
+        if action == "toggle":
+            if st is None or (st["estop"] == "open" and st["state"] != "run"):
+                return
+            self.conveyor_toggle()
+        elif action in ("faster", "slower"):
+            self.conveyor_speed_step(1 if action == "faster" else -1)
+        elif action == "flip":
+            self.conveyor_flip_dir()
 
     def _dash_toggle(self, i):
         """Toggle relay i from the phone, if it's a relay in use."""
         if 0 <= i < len(RELAY_PINS) and self.s["relays"][i]["use"]:
             self.toggle_relay(i)
+
+    def show_qr(self, url):
+        """The QR code of the web app's address (redrawn only when it changes)."""
+        if url == self._qr_for or not hasattr(self, "qr_label"):
+            return
+        self._qr_for = url
+        if not url or segno is None:
+            self.qr_label.configure(image=None, text="")
+            self.qr_label._qr = None
+            return
+        qr = segno.make(url, error="m")
+        mods = [list(row) for row in qr.matrix]
+        n, quiet = len(mods), 3
+        img = Image.new("L", (n + 2 * quiet, n + 2 * quiet), 255)
+        px = img.load()
+        for y, row in enumerate(mods):
+            for x, on in enumerate(row):
+                if on:
+                    px[x + quiet, y + quiet] = 0
+        size = 150
+        img = img.resize((size * 2, size * 2), Image.NEAREST)     # crisp at 200 % scaling
+        pic = ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
+        self.qr_label._qr = pic
+        self.qr_label.configure(image=pic, text="Scan with the Beacon app or a phone's camera")
+
+    def copy_web_link(self):
+        """Copy the web app's address (http://<this PC's IP>:<port>) to the
+        clipboard, to paste into a message to a phone."""
+        urls = self.dash.urls()
+        if not urls:
+            self.dash_status.configure(text="Turn on the web app first.", text_color=AMBER)
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(urls[0])
+        self.root.update()                  # keeps it on the clipboard on Windows
+        self.copy_link_btn.configure(text="Copied \u2713")
+        self.root.after(1500, lambda: self.copy_link_btn.configure(text="Copy link"))
 
     def start_dashboard(self):
         """Start the phone dashboard web server on the chosen port and PIN."""
@@ -6289,11 +7408,29 @@ class App:
     def build_subpages(self):
         """Build the three pages opened from Settings › Notifications: More
         channels, Alerts & safety, Phone & Wi-Fi (built together on first
-        use)."""
-        self.subpages = {}
-        self._build_channels_page()
-        self._build_safety_page()
-        self._build_remote_page()
+        use). Only missing ones are built: prebuild_subpages() may have
+        made some already."""
+        for name, build in self._subpage_builders():
+            if name not in self.subpages:
+                build()
+
+    def _subpage_builders(self):
+        return [("channels", self._build_channels_page), ("safety", self._build_safety_page),
+                ("remote", self._build_remote_page)]
+
+    def prebuild_subpages(self, todo=None):
+        """While Settings is open, build the sub-pages one by one in quiet
+        moments, so the first search doesn't freeze to build them."""
+        todo = self._subpage_builders() if todo is None else todo
+        while todo and todo[0][0] in self.subpages:
+            todo = todo[1:]
+        if not todo:
+            return
+        if self.page != "settings" or self.search_var.get():
+            self.root.after(1500, lambda: self.prebuild_subpages(todo))
+            return
+        todo[0][1]()
+        self.root.after(250, lambda: self.prebuild_subpages(todo[1:]))
 
     def channel_test(self, box, name):
         """A "Send test" button with a result line under it, for one channel."""
@@ -6446,18 +7583,43 @@ class App:
         ESP32 Wi-Fi light's address."""
         p, body = self.page_frame("Phone & Wi-Fi")
         self.subpages["remote"] = p
-        box = self.section(body, "Phone dashboard")
-        self.switch_row(box, "dash_on", "Phone dashboard",
-                        "Live status and relay buttons in your phone's browser",
+        box = self.section(body, "Web app")
+        self.switch_row(box, "dash_on", "Web app",
+                        "Status, stats and relay buttons on phones and PCs on this Wi-Fi",
                         on_change=self._dash_changed)
         self.entry_row(box, "dash_port", "Port", kind=int)
-        self.entry_row(box, "dash_pin", "PIN (optional, numbers)", secret=True)
+        r = self.row(box, "Password", "Shared by everyone, 6+ characters")
+        ctk.CTkButton(r, text="Set", width=54, height=28, corner_radius=8,
+                      font=self.font(12, "bold"), command=self.set_web_password).pack(side="right")
+        self.web_pw_entry = ctk.CTkEntry(r, width=150, show="•", font=self.font(12))
+        self.web_pw_entry.pack(side="right", padx=6)
+        self.web_pw_status = self.note(box, "✓ A password is set." if self.web_auth.password_set()
+                                       else "No password yet: nobody can log in.", pady=(0, 4))
+        r = self.row(box, "Logged-in devices", "Remove one, or log everyone out")
+        self.action_button(r, "Log out all", self.web_logout_all, 90).pack(side="right")
+        self.web_devices_box = PlainFrame(box)
+        self.web_devices_box.pack(fill="x", pady=(0, 6))
+        self.show_web_devices()
         r = ctk.CTkFrame(box, fg_color="transparent")
         r.pack(fill="x", padx=14, pady=(8, 0))
         self.action_button(r, "Apply", self._dash_changed, 80).pack(side="left")
         self.fw_btn = self.action_button(r, "Allow on Wi-Fi", self.allow_firewall, 120)
         self.fw_btn.pack(side="left", padx=6)
         self.dash_status = self.note(box, "", pady=(6, 0))
+        r = PlainFrame(box)
+        r.pack(fill="x", padx=14, pady=(6, 0))
+        self.copy_link_btn = self.action_button(r, "Copy link", self.copy_web_link, 100)
+        self.copy_link_btn.pack(side="left")
+        self.index_setting("Copy link", "The web app's address (IP and port) for a phone or PC",
+                           r, self.copy_link_btn)
+        # The address as a QR code: the Android app scans it to connect, and
+        # any phone's camera opens the web app with it
+        self.qr_label = ctk.CTkLabel(box, text="", font=self.font(11), text_color=MUTED,
+                                     fg_color="transparent", compound="top", justify="center")
+        self.qr_label.pack(padx=14, pady=(10, 0))
+        self.index_setting("QR code", "Scan with the Beacon app or a phone's camera",
+                           self.qr_label, self.qr_label)
+        self._qr_for = None
         self.fw_status = self.note(box, "", pady=(4, 0))
         self.note(box, ("Your phone must be on the same Wi-Fi as this PC. Windows Firewall "
                         "blocks phones until you press Allow on Wi-Fi once (it asks for "
@@ -6483,9 +7645,11 @@ class App:
         if self.page == "remote":
             self.wifi_status.configure(text=self.netlight.status if self.s["wifi_on"] else "")
             if self.dash.running():
-                self.dash_status.configure(text="Open on your phone:" + "\n" +
+                self.dash_status.configure(text="Open on a phone or PC on this Wi-Fi:" + "\n" +
                                            "\n".join(self.dash.urls()), text_color=MUTED)
+                self.show_qr(self.dash.urls()[0] if self.dash.urls() else None)
             else:
+                self.show_qr(None)
                 self.dash_status.configure(text=self.dash.error, text_color=RED)
         elif self.page == "safety":
             inp = getattr(self, "live_inputs", None)
@@ -6623,6 +7787,11 @@ class App:
         """Step 1: how LightBurn is read, with the mode switch and a live check
         that Beacon can see it."""
         self.wiz_title.configure(text="1  ·  Reading LightBurn")
+        self._wiz_text("No LightBurn on this PC?", color=TEXT, bold=True, pady=(4, 0))
+        self._wiz_text("For a stack light or sound in another room: this Beacon can follow the "
+                       "Beacon at the laser instead.")
+        self.action_button(self.wiz_body, "Follow another Beacon \u203a", self.wiz_follow,
+                           190).pack(anchor="w", padx=8, pady=(2, 10))
         self._wiz_text("Screen (OCR)", color=TEXT, bold=True, pady=(4, 0))
         self._wiz_text("Beacon looks at LightBurn's Laser panel and reads the status text, the "
                        "way you would. Works with every LightBurn version, including older than "
@@ -6643,6 +7812,20 @@ class App:
         self._wiz_live_label()
         self.action_button(self.wiz_body, "Look again", self.find_lightburn_again, 110).pack(
             anchor="w", padx=8, pady=(2, 8))
+
+    def wiz_follow(self):
+        """The assistant's "Follow another Beacon": finish it and open
+        Settings › Detection with Another Beacon chosen."""
+        self.s["setup_done"] = True
+        save_settings(self.s)
+        self.ensure_page("settings")
+        if self.s["source"] != "follow":
+            self.set_source(self.SOURCES["follow"])
+            self.source_seg.set(self.SOURCES["follow"])
+        self.show_page("settings")
+        self.root.after(100, lambda: self.reveal_setting(next(
+            e for e in self.search_index if e["label"] == "Beacon to follow")))
+        self.root.after(400, self.find_beacons_click)
 
     def _wiz_set_mode(self, label):
         """The mode switch in the assistant: same as Settings › Detection."""
@@ -6967,6 +8150,10 @@ class App:
         # Restored from the taskbar while in pill mode: show the pill again
         if e.widget is self.root and self._pill_minimized and self.s["compact"]:
             self.restore_pill()
+        # Started as the pill: Settings couldn't be laid out yet, so do it now
+        # that the window shows (after it has drawn), so it opens at once
+        elif e.widget is self.root:
+            self.root.after(700, self._park_if_hidden)
 
     def restore_pill(self):
         """Show the pill again after it was minimised to the taskbar."""

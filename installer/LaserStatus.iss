@@ -11,7 +11,7 @@
 ; install folder, {autoprograms} the Start menu, {userappdata} %APPDATA%.
 
 #define MyAppName      "Beacon"
-#define MyAppVersion   "2.1.3"
+#define MyAppVersion   "2.2.0"
 #define MyAppPublisher "Beacon"
 #define MyAppExeName   "Beacon.exe"
 ; Shortcut name, matching the window title (RELEASE_LABEL in laser_status_app.py)
@@ -60,6 +60,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\dist\Beacon\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\laser_stack_light\laser_stack_light.ino"; DestDir: "{app}\Arduino\laser_stack_light"; Flags: ignoreversion
 Source: "..\esp32_stack_light\esp32_stack_light.ino"; DestDir: "{app}\Arduino\esp32_stack_light"; Flags: ignoreversion
+Source: "..\conveyor_line\conveyor_line.ino"; DestDir: "{app}\Arduino\conveyor_line"; Flags: ignoreversion
 Source: "..\docs\hardware-kit.md"; DestDir: "{app}\Docs"; Flags: ignoreversion
 
 [InstallDelete]

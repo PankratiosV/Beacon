@@ -40,7 +40,11 @@ Windows 10/11 (64-bit) and macOS 12.3 or newer. Free for personal and business u
   and SMS; hourly, daily and weekly usage reports.
 - **Statistics:** run time per day and week, jobs, customers and materials, cost per job,
   a quote calculator and maintenance reminders; PDF/Excel monthly reports.
-- **Phone dashboard** on your Wi-Fi, a detection-accuracy log, and more.
+- **Web app** for phones and PCs on your Wi-Fi: live status, all the statistics, relay and
+  conveyor buttons and a sound when a job finishes, behind one shared password.
+- **Follow mode:** a second PC shows another Beacon's status with its own stack light.
+- **Conveyor control** for a stepper conveyor (`conveyor_line/`), a detection-accuracy log,
+  and more.
 
 > **Safety:** Beacon is a convenience, **not a safety device**. Never leave a running laser
 > unattended. See [docs/hardware-kit.md](docs/hardware-kit.md) before wiring anything.
@@ -60,7 +64,7 @@ Security*, scroll down, choose *Open Anyway*, then open the installer again. Bea
 for:
 
 - **Screen Recording**: needed to read LightBurn's window. It isn't needed in API-only mode.
-- **Local Network**: needed for the Wi-Fi light, smart plugs and the phone dashboard.
+- **Local Network**: needed for the Wi-Fi light, smart plugs, the web app and Follow mode.
 - **Notifications**: needed for pop-up alerts.
 
 ## Run from the source
@@ -117,7 +121,10 @@ Every release must be signed with the same certificate:
 | Path | What |
 |---|---|
 | `laser_status_app.py` | The app: LightBurn readers, window, pill, settings, statistics |
-| `beacon/` | Modules: LightBurn API client, notifications, smart plugs, exports, phone dashboard, updater, Windows and macOS integration, detection log |
+| `beacon/` | Modules: LightBurn API client, notifications, smart plugs, exports, web app server, conveyor link, built-in sounds, updater, Windows and macOS integration, detection log |
+| `webapp/` | The web app (phones and PCs on the Wi-Fi) |
+| `android/` | The Android app (shows the web app, plus alerts and live status in the notification bar) |
+| `conveyor_line/` | Arduino sketch for the stepper conveyor (TB6600 driver) |
 | `laser_stack_light/` | Arduino Uno sketch (stack light, buzzer, relays, safety inputs) |
 | `esp32_stack_light/` | ESP32 Wi-Fi version of the same |
 | `docs/hardware-kit.md` | Parts list, wiring and safety notes |

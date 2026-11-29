@@ -59,5 +59,12 @@ for out in low high; do
         cp "$tmp/laser_stack_light.ino.hex" "$OUT/laser_stack_light-$out-$buzz.hex"
     done
 done
+# The conveyor controller (Settings > Conveyor > Install on Arduino): one file,
+# for an Uno or a Nano
+tmp="$DIR/out-conveyor"
+rm -rf "$tmp"
+"${ARD[@]}" compile --fqbn arduino:avr:uno --output-dir "$tmp" conveyor_line |
+    grep -E "Sketch uses|Global variables" | sed "s/^/  conveyor: /"
+cp "$tmp/conveyor_line.ino.hex" "$OUT/conveyor_line.hex"
 echo "Done: $OUT/"
 ls -l "$OUT"

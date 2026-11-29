@@ -6,6 +6,8 @@ darkdetect==0.8.0
 pillow==12.3.0
 psutil==7.2.2
 pyserial==3.5
+# QR code of the web app's address (pure Python)
+segno==1.6.6
 pywin32==312
 winrt-runtime==3.2.1
 winrt-Windows.Foundation==3.2.1

@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Beacon</title>
+  <meta name="theme-color" content="#0E1014">
+  <meta name="color-scheme" content="dark light">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/favicon.png" sizes="32x32">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Beacon">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+  <script src="/stats.js" defer></script>
+</head>
+<body>
+  <!-- Login: one shared password, only on this network -->
+  <main id="login" class="login" hidden>
+    <form id="login-form" class="login-card" autocomplete="on">
+      <img src="/icon-192.png" alt="" width="64" height="64">
+      <h1>Beacon</h1>
+      <p class="muted">Live laser status on this Wi-Fi</p>
+      <input id="password" type="password" name="password" autocomplete="current-password"
+             placeholder="Password" required>
+      <input id="device" type="text" name="device" maxlength="40" autocomplete="off"
+             placeholder="This device's name (optional)">
+      <button type="submit" class="btn-primary">Log in</button>
+      <p id="login-msg" class="login-msg" role="alert"></p>
+    </form>
+  </main>
+
+  <!-- The app -->
+  <div id="app" class="app" hidden>
+    <header class="head">
+      <h1 id="head">Live Laser Status</h1>
+      <nav class="tabs" aria-label="Pages">
+        <button class="icon on" data-tab="status" aria-label="Status" title="Status">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="9" fill="none" stroke-width="1.6"/></svg>
+        </button>
+        <button class="icon" data-tab="stats" aria-label="Statistics" title="Statistics">
+          <svg viewBox="0 0 24 24"><rect x="4" y="12" width="3.4" height="8" rx="1"/><rect x="10.3" y="6" width="3.4" height="14" rx="1"/><rect x="16.6" y="9" width="3.4" height="11" rx="1"/></svg>
+        </button>
+        <button class="icon" data-tab="sound" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24"><path d="M10.37 5.19 L10.70 2.89 L13.30 2.89 L13.63 5.19 L15.66 6.03 L17.52 4.64 L19.36 6.48 L17.97 8.34 L18.81 10.37 L21.11 10.70 L21.11 13.30 L18.81 13.63 L17.97 15.66 L19.36 17.52 L17.52 19.36 L15.66 17.97 L13.63 18.81 L13.30 21.11 L10.70 21.11 L10.37 18.81 L8.34 17.97 L6.48 19.36 L4.64 17.52 L6.03 15.66 L5.19 13.63 L2.89 13.30 L2.89 10.70 L5.19 10.37 L6.03 8.34 L4.64 6.48 L6.48 4.64 L8.34 6.03Z" fill="none" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="none" stroke-width="1.6"/></svg>
+        </button>
+        <button class="icon" id="app-alerts" aria-label="Alerts and live status" title="Alerts and live status" hidden>
+          <svg viewBox="0 0 24 24"><path d="M12 3.5a5.5 5.5 0 0 0-5.5 5.5v3.4L5 15.2v1.3h14v-1.3l-1.5-2.8V9A5.5 5.5 0 0 0 12 3.5z" fill="none" stroke-width="1.7" stroke-linejoin="round"/><path d="M9.8 19a2.3 2.3 0 0 0 4.4 0" fill="none" stroke-width="1.7" stroke-linecap="round"/></svg>
+        </button>
+        <button class="icon" id="logout" aria-label="Log out" title="Log out">
+          <svg viewBox="0 0 24 24"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4" fill="none" stroke-width="1.8" stroke-linecap="round"/><path d="M14 8l4 4-4 4M18 12H9" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </nav>
+    </header>
+
+    <div id="test-chip" class="chip" hidden>TEST MODE</div>
+    <button id="sound-blocked" class="offline sound-blocked" hidden>Sound is on, but the browser is holding it back. Click here once to allow it.</button>
+    <div id="offline" class="offline" hidden>Can't reach Beacon. You need to be on the shop's Wi-Fi, with Beacon open.</div>
+
+    <section id="tab-status" class="tab-page">
+      <div id="card" class="card">
+        <svg class="outline" aria-hidden="true"><rect id="outline-rect"/></svg>
+        <div class="orb-wrap" aria-hidden="true">
+          <div class="glow"></div>
+          <svg class="ring" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40"/></svg>
+          <div class="orb"></div>
+        </div>
+        <div id="title" class="title">…</div>
+        <div id="sub" class="sub"></div>
+        <div id="bar" class="bar off"><i id="fill"></i></div>
+      </div>
+      <div id="relays" class="relays"></div>
+      <div id="conveyor" class="panel conveyor" hidden>
+        <div class="cv-head"><b>Conveyor</b><span id="cv-state" class="cv-state"></span></div>
+        <div class="belt" aria-hidden="true"><i></i></div>
+        <div class="cv-row">
+          <button id="cv-run" class="cv-run" type="button">Run</button>
+          <button id="cv-slower" class="cv-btn" type="button" aria-label="Slower">−</button>
+          <span id="cv-speed" class="cv-speed"></span>
+          <button id="cv-faster" class="cv-btn" type="button" aria-label="Faster">+</button>
+          <button id="cv-dir" class="cv-btn" type="button" aria-label="Direction">→</button>
+        </div>
+      </div>
+      <footer class="foot"><span id="today">Run time today –</span><span><i id="link-dot" class="dot"></i></span></footer>
+    </section>
+
+    <section id="tab-stats" class="tab-page" hidden>
+      <nav class="subtabs" aria-label="Statistics">
+        <button class="on" data-sub="usage">Usage</button>
+        <button data-sub="costs">Costs</button>
+        <button data-sub="jobs">Jobs</button>
+        <button data-sub="customers">Customers</button>
+        <button data-sub="quote">Quote</button>
+        <button data-sub="maint">Upkeep</button>
+      </nav>
+      <p id="st-wait" class="muted note" hidden>Gathering the numbers…</p>
+
+      <div id="sub-usage" class="sub-page">
+        <div id="u-cards" class="stat-cards"></div>
+        <div class="panel"><div id="u-ctl" class="chart-ctl"></div><div id="u-plot" class="plot"></div></div>
+        <p class="muted note">Running time only: pauses, stops and test mode are left out.</p>
+      </div>
+      <div id="sub-costs" class="sub-page" hidden>
+        <div id="c-cards" class="stat-cards"></div>
+        <div class="panel"><div id="c-ctl" class="chart-ctl"></div><div id="c-plot" class="plot"></div></div>
+      </div>
+      <div id="sub-jobs" class="sub-page" hidden>
+        <input id="j-search" class="search" type="search" placeholder="Search name, customer, material" autocomplete="off">
+        <p id="j-count" class="muted note"></p>
+        <div class="panel"><ul id="j-list" class="jobs"></ul>
+          <button id="j-more" class="btn-ghost" type="button" hidden>Show more</button></div>
+      </div>
+      <div id="sub-customers" class="sub-page" hidden>
+        <select id="m-month" class="month-pick" aria-label="Month"></select>
+        <div id="m-cards" class="stat-cards"></div>
+        <div class="panel"><h2>Customers</h2><ul id="m-clients" class="groups"></ul></div>
+        <div class="panel"><h2>Materials</h2><ul id="m-materials" class="groups"></ul></div>
+      </div>
+      <div id="sub-quote" class="sub-page" hidden>
+        <div id="q-inputs" class="panel form"></div>
+        <div id="q-cards" class="stat-cards"></div>
+        <p id="q-note" class="muted note"></p>
+      </div>
+      <div id="sub-maint" class="sub-page" hidden>
+        <p id="mt-total" class="muted note"></p>
+        <div class="panel"><ul id="mt-list" class="maint"></ul></div>
+      </div>
+    </section>
+
+    <section id="tab-sound" class="tab-page" hidden>
+      <div id="app-card" class="panel app-card" hidden>
+        <div class="app-row"><span class="muted">Connected to</span><b id="app-name"></b></div>
+        <div class="app-btns">
+          <button id="app-alerts-btn" class="btn-ghost" type="button">Alerts &amp; live status</button>
+          <button id="app-switch" class="btn-ghost" type="button">Connect to a different Beacon</button>
+        </div>
+      </div>
+      <div class="panel form">
+        <div class="field"><span>Appearance <small>This device only</small></span>
+          <div class="seg" role="radiogroup" aria-label="Appearance">
+            <button type="button" role="radio" data-look="system">System</button>
+            <button type="button" role="radio" data-look="light">Light</button>
+            <button type="button" role="radio" data-look="dark">Dark</button>
+            <button type="button" role="radio" data-look="beacon">Like Beacon</button>
+          </div>
+        </div>
+      </div>
+      <div id="sound-panel" class="panel form">
+        <label class="switch-row">
+          <span><b>Sound when a job finishes</b><small>On this device only. Each PC or phone has its own.</small></span>
+          <input id="snd-on" type="checkbox" role="switch">
+        </label>
+        <label class="field"><span>Sound</span>
+          <select id="snd-name">
+            <option value="chime">Chime</option>
+            <option value="bell">Bell</option>
+            <option value="dingdong">Ding-dong</option>
+            <option value="beeps">Beeps</option>
+            <option value="alarm">Alarm (loud)</option>
+            <option value="custom">My own sound file…</option>
+          </select>
+        </label>
+        <div id="snd-custom" class="custom" hidden>
+          <span id="snd-file-name" class="muted">No file chosen</span>
+          <label class="btn-small">Choose file<input id="snd-file" type="file" accept="audio/*" hidden></label>
+        </div>
+        <label class="field"><span>Volume <output id="snd-vol-out"></output></span>
+          <input id="snd-vol" type="range" min="0" max="100" step="5">
+        </label>
+        <label class="field"><span>Play it</span>
+          <select id="snd-repeat">
+            <option value="1">Once</option>
+            <option value="2">Twice</option>
+            <option value="3">3 times</option>
+            <option value="5">5 times</option>
+          </select>
+        </label>
+        <button id="snd-test" class="btn-primary" type="button">Play a test</button>
+        <p id="snd-msg" class="snd-msg" role="status"></p>
+      </div>
+      <p id="app-sound-note" class="muted note" hidden>Sounds are set in the app: tap the bell at the top. They also play with the phone locked.</p>
+      <p id="sound-note" class="muted note">The sound plays only while this page is open, the moment a job
+        finishes. A job that finished while the page was closed, asleep or locked
+        stays silent. On a PC it plays even with the window in the background.</p>
+    </section>
+
+    <!-- A very small window becomes the compact pill, like Beacon's own -->
+    <div id="pill" class="pill" aria-live="polite">
+      <svg class="outline" aria-hidden="true"><rect id="pill-rect"/></svg>
+      <i class="pill-dot"></i><b id="pill-title">…</b><span id="pill-time"></span>
+    </div>
+  </div>
+</body>
+</html>
