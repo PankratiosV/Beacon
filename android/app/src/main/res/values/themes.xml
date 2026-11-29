@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Beacon's dark look: the same colours as the desktop app and web app -->
+    <style name="Theme.Beacon" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">#3B82F6</item>
+        <item name="colorPrimaryDark">#0E1014</item>
+        <item name="colorAccent">#3B82F6</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:textColorPrimary">#F1F5F9</item>
+        <item name="android:textColorSecondary">#8B93A3</item>
+    </style>
+    <color name="bg">#0E1014</color>
+</resources>

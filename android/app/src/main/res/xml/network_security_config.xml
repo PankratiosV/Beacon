@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Beacon's web app runs on the shop's own Wi-Fi at a local address
+     (http://192.168.x.x:8765), so plain HTTP must be allowed. The app only
+     ever talks to the Beacon address the user connected to. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
