@@ -12,6 +12,7 @@
 |---|---|
 | **Windows 10/11** | **[Download Beacon for Windows](https://github.com/PankratiosV/Beacon/releases/latest/download/Beacon-Setup-2.2.0.exe)** (.exe installer) |
 | **Mac** (Apple Silicon or Intel, macOS 12.3+) | **[Download Beacon for Mac](https://github.com/PankratiosV/Beacon/releases/download/v2.1.0/Beacon-2.1.0.pkg)** (.pkg installer) · [.dmg](https://github.com/PankratiosV/Beacon/releases/download/v2.1.0/Beacon-2.1.0.dmg) · version 2.1.0 |
+| **Android** (8.0+, a phone or tablet on the same Wi-Fi) | **[Download the Beacon app](https://github.com/PankratiosV/Beacon/releases/download/v2.2.0/Beacon-Android-1.0.0.apk)** (.apk) · alerts with the phone locked and live status in the notification bar. Open it on the phone and allow *Install unknown apps*. |
 
 All versions and release notes: **[Releases](https://github.com/PankratiosV/Beacon/releases/latest)**.
 Installation help is under [Install](#install) below.
